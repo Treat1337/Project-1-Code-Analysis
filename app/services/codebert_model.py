@@ -31,7 +31,12 @@ class TrainedCodeBERTModel:
     ) -> dict[str, Any]:
         with torch.no_grad():
             text = format_model_text(
-                code, compiler_message, problem_description, sample_input, sample_output
+                code,
+                compiler_message,
+                problem_description,
+                sample_input,
+                sample_output,
+                strip_boilerplate=True,
             )
             inputs = self.tokenizer(
                 text,

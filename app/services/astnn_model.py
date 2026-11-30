@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import random
 import re
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -8,6 +10,8 @@ import torch
 import tree_sitter_cpp
 from torch import Tensor, nn
 from tree_sitter import Language, Parser
+
+from app.services.code_preprocessing import clean_cpp_code
 
 
 ASTNN_HIDDEN_SIZE = 128
@@ -17,6 +21,8 @@ ASTNN_MAX_STATEMENTS = 256
 ASTNN_UNKNOWN_TOKEN = "<UNK>"
 
 AstTree = tuple[int, tuple["AstTree", ...]]
+
+_SKIP_TOP_LEVEL_TYPES = {"comment", "preproc_include", "using_declaration"}
 
 
 def create_cpp_parser() -> Parser:
@@ -39,47 +45,162 @@ def _terminal_label(node: Any, source: bytes) -> str:
 def _statement_nodes(root: Any) -> list[Any]:
     statements: list[Any] = []
     for top_level in root.named_children:
+        if top_level.type in _SKIP_TOP_LEVEL_TYPES:
+            continue
         if top_level.type == "function_definition":
             body = next(
                 (child for child in top_level.named_children if child.type == "compound_statement"),
                 None,
             )
             if body is not None:
-                statements.extend(body.named_children)
+                statements.extend(
+                    child for child in body.named_children if child.type != "comment"
+                )
                 continue
         statements.append(top_level)
     if not statements:
-        statements.append(root)
+        statements.extend(
+            child for child in root.named_children if child.type not in _SKIP_TOP_LEVEL_TYPES
+        )
     return statements[:ASTNN_MAX_STATEMENTS]
 
 
-def _node_tokens(node: Any, source: bytes, tokens: set[str], budget: list[int]) -> None:
-    if budget[0] <= 0:
+def _collect_node_sequence(node: Any, source: bytes, seq: list[str], budget: list[int]) -> None:
+    if budget[0] <= 0 or node.type == "comment":
         return
     budget[0] -= 1
     if node.child_count == 0:
-        tokens.add(_terminal_label(node, source))
+        seq.append(_terminal_label(node, source))
         return
-    tokens.add(node.type)
+    seq.append(node.type)
     for child in node.children:
-        _node_tokens(child, source, tokens, budget)
+        _collect_node_sequence(child, source, seq, budget)
 
 
-def build_ast_vocabulary(codes: list[str], parser: Parser) -> dict[str, int]:
-    tokens = {ASTNN_UNKNOWN_TOKEN}
+def extract_ast_token_sequences(codes: list[str], parser: Parser) -> list[list[str]]:
+    """Extract DFS AST node token sequences from C++ code samples using tree-sitter-cpp."""
+    sequences: list[list[str]] = []
     for code in codes:
-        source = code.encode("utf-8", errors="replace")
+        cleaned = clean_cpp_code(code) or code
+        source = cleaned.encode("utf-8", errors="replace")
         root = parser.parse(source).root_node
+        seq: list[str] = []
         budget = [ASTNN_MAX_NODES]
         for node in _statement_nodes(root):
-            _node_tokens(node, source, tokens, budget)
+            _collect_node_sequence(node, source, seq, budget)
             if budget[0] <= 0:
                 break
+        sequences.append(seq)
+    return sequences
+
+
+def build_ast_vocabulary(
+    codes: list[str],
+    parser: Parser,
+    min_count: int = 1,
+) -> dict[str, int]:
+    """Build AST vocabulary with min_count filtering and <UNK> token handling."""
+    counts: Counter[str] = Counter()
+    for seq in extract_ast_token_sequences(codes, parser):
+        counts.update(seq)
+    tokens = {ASTNN_UNKNOWN_TOKEN}
+    for token, count in counts.items():
+        if count >= min_count:
+            tokens.add(token)
     return {token: index for index, token in enumerate(sorted(tokens))}
 
 
-def encode_ast(code: str, vocabulary: dict[str, int], parser: Parser) -> list[AstTree]:
-    source = code.encode("utf-8", errors="replace")
+def pretrain_ast_word2vec(
+    sequences: list[list[str]],
+    vocabulary: dict[str, int],
+    embedding_size: int = ASTNN_EMBEDDING_SIZE,
+    window: int = 5,
+    epochs: int = 5,
+    batch_size: int = 2048,
+    negatives: int = 5,
+    device: torch.device | None = None,
+    seed: int = 42,
+) -> Tensor:
+    """Pretrain Skip-Gram Word2Vec embeddings on parsed C++ AST node sequences."""
+    vocab_size = len(vocabulary)
+    unknown_id = vocabulary[ASTNN_UNKNOWN_TOKEN]
+    dev = device or torch.device("cpu")
+
+    pairs_center: list[int] = []
+    pairs_ctx: list[int] = []
+    for seq in sequences:
+        ids = [vocabulary.get(tok, unknown_id) for tok in seq]
+        n = len(ids)
+        for i, center in enumerate(ids):
+            left = max(0, i - window)
+            right = min(n, i + window + 1)
+            for j in range(left, right):
+                if j != i:
+                    pairs_center.append(center)
+                    pairs_ctx.append(ids[j])
+
+    if not pairs_center or vocab_size < 2:
+        emb = torch.empty((vocab_size, embedding_size), dtype=torch.float32)
+        nn.init.xavier_uniform_(emb)
+        return emb
+
+    rng = random.Random(seed)
+    combined = list(zip(pairs_center, pairs_ctx))
+    if len(combined) > 250_000:
+        combined = rng.sample(combined, 250_000)
+
+    centers_t = torch.tensor([c for c, _ in combined], dtype=torch.long, device=dev)
+    contexts_t = torch.tensor([ctx for _, ctx in combined], dtype=torch.long, device=dev)
+
+    in_embed = nn.Embedding(vocab_size, embedding_size).to(dev)
+    out_embed = nn.Embedding(vocab_size, embedding_size).to(dev)
+    nn.init.uniform_(in_embed.weight, -0.5 / embedding_size, 0.5 / embedding_size)
+    nn.init.zeros_(out_embed.weight)
+
+    optimizer = torch.optim.Adam(
+        list(in_embed.parameters()) + list(out_embed.parameters()), lr=2e-3
+    )
+
+    num_pairs = centers_t.size(0)
+    for _ in range(epochs):
+        perm = torch.randperm(num_pairs, device=dev)
+        for start in range(0, num_pairs, batch_size):
+            idx = perm[start : start + batch_size]
+            c_batch = centers_t[idx]
+            pos_batch = contexts_t[idx]
+            neg_batch = torch.randint(
+                0, vocab_size, (c_batch.size(0), negatives), device=dev
+            )
+
+            v_c = in_embed(c_batch)  # [B, D]
+            v_pos = out_embed(pos_batch)  # [B, D]
+            v_neg = out_embed(neg_batch)  # [B, K, D]
+
+            pos_score = (v_c * v_pos).sum(dim=-1)
+            neg_score = torch.bmm(v_neg, v_c.unsqueeze(-1)).squeeze(-1)
+
+            loss = (
+                -nn.functional.logsigmoid(pos_score).mean()
+                - nn.functional.logsigmoid(-neg_score).mean()
+            )
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+
+    with torch.no_grad():
+        weights = in_embed.weight.detach().cpu().clone()
+    return weights
+
+
+def encode_ast(
+    code: str,
+    vocabulary: dict[str, int],
+    parser: Parser,
+    *,
+    allow_empty: bool = False,
+) -> list[AstTree]:
+    cleaned = clean_cpp_code(code) or code
+    source = cleaned.encode("utf-8", errors="replace")
     root = parser.parse(source).root_node
     unknown_id = vocabulary[ASTNN_UNKNOWN_TOKEN]
     budget = [ASTNN_MAX_NODES]
@@ -89,7 +210,9 @@ def encode_ast(code: str, vocabulary: dict[str, int], parser: Parser) -> list[As
             return unknown_id, ()
         budget[0] -= 1
         label = _terminal_label(node, source) if node.child_count == 0 else node.type
-        children = tuple(encode_node(child) for child in node.children)
+        children = tuple(
+            encode_node(child) for child in node.children if child.type != "comment"
+        )
         return vocabulary.get(label, unknown_id), children
 
     trees: list[AstTree] = []
@@ -97,7 +220,7 @@ def encode_ast(code: str, vocabulary: dict[str, int], parser: Parser) -> list[As
         if budget[0] <= 0:
             break
         trees.append(encode_node(node))
-    if not trees:
+    if not trees and not allow_empty:
         trees.append((unknown_id, ()))
     return trees
 
@@ -112,13 +235,17 @@ class ChildSumTreeLSTM(nn.Module):
         self.hidden_forget = nn.Linear(hidden_size, hidden_size, bias=False)
         self.hidden_size = hidden_size
 
-    def encode_tree(self, tree: AstTree) -> Tensor:
+    def encode_tree(self, tree: AstTree) -> tuple[Tensor, Tensor]:
         token_id, children = tree
         child_states = [self.encode_tree(child) for child in children]
         child_h = [state[0] for state in child_states]
         child_c = [state[1] for state in child_states]
-        embedding = self.embedding(torch.tensor(token_id, device=self.embedding.weight.device))
-        summed_h = torch.stack(child_h).sum(dim=0) if child_h else embedding.new_zeros(self.hidden_size)
+        embedding = self.embedding.weight[token_id]
+        summed_h = (
+            torch.stack(child_h).sum(dim=0)
+            if child_h
+            else embedding.new_zeros(self.hidden_size)
+        )
         input_gate, output_gate, update = (
             self.input_gates(embedding) + self.hidden_gates(summed_h)
         ).chunk(3, dim=-1)
@@ -136,11 +263,20 @@ class ChildSumTreeLSTM(nn.Module):
 
 
 class ASTNNClassifier(nn.Module):
-    def __init__(self, vocabulary_size: int, class_count: int) -> None:
+    def __init__(
+        self,
+        vocabulary_size: int,
+        class_count: int,
+        pretrained_embeddings: Tensor | None = None,
+        dropout: float = 0.3,
+    ) -> None:
         super().__init__()
         self.tree_encoder = ChildSumTreeLSTM(
             vocabulary_size, ASTNN_EMBEDDING_SIZE, ASTNN_HIDDEN_SIZE
         )
+        if pretrained_embeddings is not None:
+            with torch.no_grad():
+                self.tree_encoder.embedding.weight.copy_(pretrained_embeddings)
         self.statement_encoder = nn.GRU(
             ASTNN_HIDDEN_SIZE,
             ASTNN_HIDDEN_SIZE // 2,
@@ -148,6 +284,7 @@ class ASTNNClassifier(nn.Module):
             bidirectional=True,
         )
         self.attention = nn.Linear(ASTNN_HIDDEN_SIZE, 1)
+        self.dropout = nn.Dropout(dropout)
         self.classifier = nn.Linear(ASTNN_HIDDEN_SIZE, class_count)
 
     def forward(self, batch: list[list[AstTree]]) -> Tensor:
@@ -159,7 +296,7 @@ class ASTNNClassifier(nn.Module):
             encoded, _ = self.statement_encoder(statement_vectors)
             weights = torch.softmax(self.attention(encoded).squeeze(-1), dim=-1)
             pooled = torch.sum(encoded * weights.unsqueeze(-1), dim=1)
-            logits.append(self.classifier(pooled.squeeze(0)))
+            logits.append(self.classifier(self.dropout(pooled.squeeze(0))))
         return torch.stack(logits)
 
 
@@ -186,7 +323,7 @@ class TrainedASTNNModel:
         _sample_output: str = "",
     ) -> dict[str, Any]:
         with torch.no_grad():
-            trees = encode_ast(code, self.vocabulary, self.parser)
+            trees = encode_ast(code, self.vocabulary, self.parser, allow_empty=False)
             logits = self.model([trees])[0]
             probabilities = torch.softmax(logits, dim=-1)
             confidence, index = torch.max(probabilities, dim=-1)

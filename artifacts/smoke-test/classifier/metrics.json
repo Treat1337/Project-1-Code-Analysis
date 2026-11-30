@@ -1,0 +1,102 @@
+{
+  "model": "tfidf_static_logistic_regression",
+  "dataset": "Dataset\\codenet_verdicts_smoke.csv",
+  "sample_count": 250,
+  "train_count": 185,
+  "val_count": 25,
+  "test_count": 51,
+  "split": "problem-disjoint",
+  "labels": [
+    "accepted",
+    "compile_error",
+    "runtime_error",
+    "time_limit_exceeded",
+    "wrong_answer"
+  ],
+  "val_accuracy": 0.4,
+  "val_macro_f1": 0.3396,
+  "accuracy": 0.2549,
+  "macro_f1": 0.2441,
+  "confusion_matrix": [
+    [
+      3,
+      4,
+      1,
+      0,
+      1
+    ],
+    [
+      4,
+      5,
+      3,
+      0,
+      0
+    ],
+    [
+      0,
+      4,
+      1,
+      2,
+      3
+    ],
+    [
+      2,
+      2,
+      2,
+      2,
+      2
+    ],
+    [
+      3,
+      1,
+      2,
+      2,
+      2
+    ]
+  ],
+  "classification_report": {
+    "accepted": {
+      "precision": 0.25,
+      "recall": 0.3333333333333333,
+      "f1-score": 0.2857142857142857,
+      "support": 9.0
+    },
+    "compile_error": {
+      "precision": 0.3125,
+      "recall": 0.4166666666666667,
+      "f1-score": 0.35714285714285715,
+      "support": 12.0
+    },
+    "runtime_error": {
+      "precision": 0.1111111111111111,
+      "recall": 0.1,
+      "f1-score": 0.10526315789473684,
+      "support": 10.0
+    },
+    "time_limit_exceeded": {
+      "precision": 0.3333333333333333,
+      "recall": 0.2,
+      "f1-score": 0.25,
+      "support": 10.0
+    },
+    "wrong_answer": {
+      "precision": 0.25,
+      "recall": 0.2,
+      "f1-score": 0.2222222222222222,
+      "support": 10.0
+    },
+    "accuracy": 0.2549019607843137,
+    "macro avg": {
+      "precision": 0.2513888888888889,
+      "recall": 0.25,
+      "f1-score": 0.24406850459482038,
+      "support": 51.0
+    },
+    "weighted avg": {
+      "precision": 0.2538126361655773,
+      "recall": 0.2549019607843137,
+      "f1-score": 0.24768620898651852,
+      "support": 51.0
+    }
+  }
+}

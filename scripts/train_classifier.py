@@ -3,19 +3,13 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import math
 import sys
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
 import joblib
-import numpy as np
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, classification_report, confusion_matrix, f1_score
-from sklearn.model_selection import GroupShuffleSplit, train_test_split
-from sklearn.pipeline import Pipeline
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 for stream in (sys.stdout, sys.stderr):
@@ -24,9 +18,12 @@ for stream in (sys.stdout, sys.stderr):
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from app.services.classifier import build_classifier_pipeline
 from scripts.codenet_dataset import (
+    balance_train_indices,
     format_model_text,
     load_examples as load_dataset_examples,
+    split_dataset_indices,
 )
 
 
@@ -36,38 +33,47 @@ def load_examples(
     folder_batch_size: int = 50,
     io_workers: int = 8,
     max_per_label: int = 0,
-) -> tuple[list[str], list[str], list[str]]:
-    texts: list[str] = []
-    labels: list[str] = []
-    groups: list[str] = []
-    for row in load_dataset_examples(
-        dataset_path,
-        max_per_label=max_per_label,
-        folder_fraction=folder_fraction,
-        folder_batch_size=folder_batch_size,
-        seed=42,
-        io_workers=io_workers,
-    ):
-        code = (row.get("code") or "").strip()
-        label = (row.get("label") or "").strip()
-        if code and label:
-            texts.append(
-                format_model_text(
-                    code,
-                    row.get("compiler_message") or "",
-                    row.get("problem_description") or "",
-                    row.get("sample_input") or "",
-                    row.get("sample_output") or "",
-                )
-            )
-            labels.append(label)
-            groups.append((row.get("problem_id") or "").strip())
-    print(f"Classifier | valid samples: {len(texts)}", flush=True)
-    return texts, labels, groups
+    include_rare_labels: bool = False,
+) -> list[dict[str, str]]:
+    examples = [
+        {
+            "code": (row.get("code") or "").strip(),
+            "label": (row.get("label") or "").strip(),
+            "compiler_message": (row.get("compiler_message") or "").strip(),
+            "problem_id": (row.get("problem_id") or "").strip(),
+            "problem_description": (row.get("problem_description") or "").strip(),
+            "sample_input": (row.get("sample_input") or "").strip(),
+            "sample_output": (row.get("sample_output") or "").strip(),
+        }
+        for row in load_dataset_examples(
+            dataset_path,
+            max_per_label=max_per_label,
+            folder_fraction=folder_fraction,
+            folder_batch_size=folder_batch_size,
+            seed=42,
+            io_workers=io_workers,
+            include_rare_labels=include_rare_labels,
+        )
+        if (row.get("code") or "").strip() and (row.get("label") or "").strip()
+    ]
+    print(f"Classifier | valid cleaned samples: {len(examples)}", flush=True)
+    return examples
+
+
+def _to_text(sample: dict[str, str]) -> str:
+    return format_model_text(
+        sample["code"],
+        sample.get("compiler_message", ""),
+        sample.get("problem_description", ""),
+        sample.get("sample_input", ""),
+        sample.get("sample_output", ""),
+    )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train TF-IDF + Logistic Regression classifier.")
+    parser = argparse.ArgumentParser(
+        description="Train Token TF-IDF + Static C++ Metrics + Logistic Regression classifier."
+    )
     parser.add_argument("--dataset", type=Path, default=PROJECT_ROOT / "Dataset" / "codenet_verdicts.csv")
     parser.add_argument(
         "--output-dir",
@@ -83,85 +89,86 @@ def main() -> None:
         default=0,
         help="Maximum samples per label for a CodeNet directory; 0 means no cap",
     )
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--include-rare-labels",
+        action="store_true",
+        help="Include ultra-rare verdicts (MLE, Presentation Error, Output Limit Exceeded)",
+    )
     args = parser.parse_args()
     if not args.dataset.is_file() and not args.dataset.is_dir():
-        parser.error(f"Không tìm thấy dataset CSV hoặc thư mục CodeNet: {args.dataset}")
-    texts, labels, groups = load_examples(
+        parser.error(f"Dataset not found: {args.dataset}")
+
+    examples = load_examples(
         args.dataset,
         args.folder_fraction,
         args.folder_batch_size,
         args.io_workers,
         args.max_per_label,
+        include_rare_labels=args.include_rare_labels,
     )
-    counts = Counter(labels)
-    if len(counts) < 2 or min(counts.values(), default=0) < 2:
-        parser.error("Dataset cần ít nhất 2 nhãn và mỗi nhãn có ít nhất 2 mẫu.")
+    counts = Counter(sample["label"] for sample in examples)
+    if len(counts) < 2 or min(counts.values(), default=0) < 3:
+        parser.error("Dataset needs at least 2 labels and at least 3 samples per label.")
 
-    test_count = max(len(counts), math.ceil(len(labels) * 0.2))
-    if len(labels) - test_count < len(counts):
-        parser.error("Không đủ mẫu để chia train/test; hãy thêm dữ liệu cho mỗi nhãn.")
-    classes = set(labels)
-    if all(groups) and len(set(groups)) > 1:
-        for seed in range(42, 62):
-            train_indices, test_indices = next(
-                GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=seed).split(
-                    texts, labels, groups
-                )
-            )
-            if (
-                {labels[index] for index in train_indices} == classes
-                and {labels[index] for index in test_indices} == classes
-            ):
-                break
-        else:
-            parser.error("Không thể chia train/test theo problem_id với đủ mọi nhãn.")
-        split_name = "problem-disjoint"
-        train_x = [texts[index] for index in train_indices]
-        test_x = [texts[index] for index in test_indices]
-        train_y = [labels[index] for index in train_indices]
-        test_y = [labels[index] for index in test_indices]
-    else:
-        train_indices, test_indices = train_test_split(
-            np.arange(len(texts)),
-            test_size=test_count,
-            random_state=42,
-            stratify=labels,
-        )
-        split_name = "stratified"
-        train_x = [texts[index] for index in train_indices]
-        test_x = [texts[index] for index in test_indices]
-        train_y = [labels[index] for index in train_indices]
-        test_y = [labels[index] for index in test_indices]
+    raw_train_idx, val_idx, test_idx, split_name = split_dataset_indices(
+        examples, val_size=0.1, test_size=0.2, seed=args.seed
+    )
+    train_idx = balance_train_indices(raw_train_idx, examples, seed=args.seed)
+
+    train_x = [_to_text(examples[i]) for i in train_idx]
+    train_y = [examples[i]["label"] for i in train_idx]
+    val_x = [_to_text(examples[i]) for i in val_idx]
+    val_y = [examples[i]["label"] for i in val_idx]
+    test_x = [_to_text(examples[i]) for i in test_idx]
+    test_y = [examples[i]["label"] for i in test_idx]
+
     print(
-        f"===== Model: TF-IDF + Logistic Regression =====\n"
-        f"Train {len(train_x)} samples | test {len(test_x)} samples | "
-        f"{len(counts)} labels | fitting model...",
+        f"===== Model: Token TF-IDF (1,3) + Static C++ Metrics + Logistic Regression =====\n"
+        f"Split ({split_name}) | train={len(train_x)} (balanced from {len(raw_train_idx)}) | "
+        f"val={len(val_x)} | test={len(test_x)} | {len(counts)} labels",
         flush=True,
     )
-    model = Pipeline(
-        [
-            ("tfidf", TfidfVectorizer(analyzer="char", ngram_range=(2, 5), max_features=50000)),
-            ("classifier", LogisticRegression(max_iter=1000, class_weight="balanced")),
-        ]
-    )
+    model = build_classifier_pipeline()
     model.fit(train_x, train_y)
-    print(f"Classifier | fitted {len(train_x)}/{len(train_x)} training samples", flush=True)
+
+    val_preds = model.predict(val_x)
+    val_acc = accuracy_score(val_y, val_preds)
+    val_f1 = f1_score(val_y, val_preds, average="macro", zero_division=0)
+    print(f"Classifier | val_accuracy={val_acc:.4f} | val_macro_f1={val_f1:.4f}", flush=True)
+
     predictions = model.predict(test_x)
     label_order = sorted(counts)
+    cm = confusion_matrix(test_y, predictions, labels=label_order)
+    cls_report_text = classification_report(
+        test_y, predictions, labels=label_order, digits=4, zero_division=0
+    )
+    cls_report_dict = classification_report(
+        test_y, predictions, labels=label_order, output_dict=True, zero_division=0
+    )
+    acc = round(accuracy_score(test_y, predictions), 4)
+    macro_f1 = round(f1_score(test_y, predictions, labels=label_order, average="macro", zero_division=0), 4)
+
+    print(f"\n[CLASSIFIER] Test Accuracy={acc:.4f} | Test Macro-F1={macro_f1:.4f}", flush=True)
+    print(f"[CLASSIFIER] Confusion Matrix (labels={label_order}):", flush=True)
+    print(cm, flush=True)
+    print(f"[CLASSIFIER] Classification Report:\n{cls_report_text}", flush=True)
+
     report: dict[str, Any] = {
-        "model": "tfidf_logistic_regression",
+        "model": "tfidf_static_logistic_regression",
         "dataset": str(args.dataset),
-        "sample_count": len(labels),
+        "sample_count": len(examples),
         "train_count": len(train_x),
+        "val_count": len(val_x),
         "test_count": len(test_x),
         "split": split_name,
         "labels": label_order,
-        "accuracy": round(accuracy_score(test_y, predictions), 4),
-        "macro_f1": round(f1_score(test_y, predictions, average="macro", zero_division=0), 4),
-        "confusion_matrix": confusion_matrix(test_y, predictions, labels=label_order).tolist(),
-        "classification_report": classification_report(
-            test_y, predictions, labels=label_order, output_dict=True, zero_division=0
-        ),
+        "val_accuracy": round(val_acc, 4),
+        "val_macro_f1": round(val_f1, 4),
+        "accuracy": acc,
+        "macro_f1": macro_f1,
+        "confusion_matrix": cm.tolist(),
+        "classification_report": cls_report_dict,
     }
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -171,11 +178,6 @@ def main() -> None:
     report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(f"Saved model: {model_path}", flush=True)
     print(f"Saved metrics: {report_path}", flush=True)
-    print(
-        f"Classifier | accuracy={report['accuracy']:.4f} | "
-        f"macro-F1={report['macro_f1']:.4f}",
-        flush=True,
-    )
 
 
 if __name__ == "__main__":

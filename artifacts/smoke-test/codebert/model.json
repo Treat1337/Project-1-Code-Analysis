@@ -1,0 +1,11 @@
+{
+  "model_type": "codebert",
+  "labels": [
+    "accepted",
+    "compile_error",
+    "runtime_error",
+    "time_limit_exceeded",
+    "wrong_answer"
+  ],
+  "max_length": 512
+}

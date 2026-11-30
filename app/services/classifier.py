@@ -1,14 +1,76 @@
+from __future__ import annotations
+
 import csv
+import re
 import sys
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
 import joblib
+import numpy as np
+from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
-from sklearn.pipeline import Pipeline
+from sklearn.pipeline import FeatureUnion, Pipeline
+from sklearn.preprocessing import StandardScaler
+
+from app.services.code_preprocessing import (
+    CPP_TOKEN_PATTERN,
+    clean_cpp_code,
+    extract_cpp_static_features,
+)
 from scripts.codenet_dataset import format_model_text
+
+_CODE_TAG_RE = re.compile(r"<CODE>\s*([\s\S]*?)\s*</CODE>")
+
+
+class CppStaticMetricsExtractor(BaseEstimator, TransformerMixin):
+    """Extract engineered static C++ metrics from formatted model text or raw code."""
+
+    def fit(self, X: list[str], y: Any = None) -> "CppStaticMetricsExtractor":
+        return self
+
+    def transform(self, X: list[str]) -> np.ndarray:
+        rows: list[list[float]] = []
+        for text in X:
+            match = _CODE_TAG_RE.search(text or "")
+            code_part = match.group(1) if match else (text or "")
+            rows.append(extract_cpp_static_features(code_part))
+        return np.asarray(rows, dtype=np.float64)
+
+
+def build_classifier_pipeline(max_features: int = 60000) -> Pipeline:
+    """Build combined token TF-IDF (1, 3) + scaled static C++ metrics classifier."""
+    features = FeatureUnion(
+        [
+            (
+                "tfidf",
+                TfidfVectorizer(
+                    token_pattern=CPP_TOKEN_PATTERN,
+                    ngram_range=(1, 3),
+                    sublinear_tf=True,
+                    lowercase=False,
+                    max_features=max_features,
+                ),
+            ),
+            (
+                "static_metrics",
+                Pipeline(
+                    [
+                        ("extract", CppStaticMetricsExtractor()),
+                        ("scale", StandardScaler()),
+                    ]
+                ),
+            ),
+        ]
+    )
+    return Pipeline(
+        [
+            ("features", features),
+            ("classifier", LogisticRegression(max_iter=2000, C=2.0, class_weight="balanced")),
+        ]
+    )
 
 
 class CodeClassifier:
@@ -51,13 +113,13 @@ class CodeClassifier:
             csv.field_size_limit(min(sys.maxsize, (1 << 31) - 1))
             with self.dataset_path.open(encoding="utf-8-sig", newline="") as source:
                 for row in csv.DictReader(source):
-                    code = (row.get("code") or "").strip()
+                    cleaned = clean_cpp_code(row.get("code") or "")
                     label = (row.get("label") or "").strip()
-                    if code and label:
+                    if cleaned and label:
                         message = (row.get("compiler_message") or "").strip()
                         texts.append(
                             format_model_text(
-                                code,
+                                cleaned,
                                 message,
                                 row.get("problem_description") or "",
                                 row.get("sample_input") or "",
@@ -72,12 +134,7 @@ class CodeClassifier:
         if len(counts) < 2 or min(counts.values()) < 2:
             self.reason = "Dataset needs at least two labels and two examples per label"
             return
-        self.pipeline = Pipeline(
-            [
-                ("tfidf", TfidfVectorizer(analyzer="char", ngram_range=(2, 5), max_features=50000)),
-                ("classifier", LogisticRegression(max_iter=1000, class_weight="balanced")),
-            ]
-        )
+        self.pipeline = build_classifier_pipeline()
         self.pipeline.fit(texts, labels)
         self.reason = ""
 
