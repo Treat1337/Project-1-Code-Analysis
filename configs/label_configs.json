@@ -1,0 +1,120 @@
+{
+  "version": "1.0",
+  "raw_verdicts": {
+    "Accepted": {
+      "normalized": "accepted",
+      "category": "correct",
+      "notes": "Passed all test cases within time and memory limits."
+    },
+    "Wrong Answer": {
+      "normalized": "wrong_answer",
+      "category": "logic_error",
+      "notes": "Compiled and terminated normally, but produced incorrect output."
+    },
+    "Runtime Error": {
+      "normalized": "runtime_error",
+      "category": "execution_failure",
+      "notes": "Crashed during execution (e.g., segfault, out-of-bounds, division by zero, uncaught exception)."
+    },
+    "Time Limit Exceeded": {
+      "normalized": "time_limit_exceeded",
+      "category": "execution_failure",
+      "notes": "Exceeded problem time limit (inefficient complexity or infinite loop)."
+    },
+    "Memory Limit Exceeded": {
+      "normalized": "memory_limit_exceeded",
+      "category": "resource_limit",
+      "notes": "Exceeded problem memory limit (excessive static/dynamic allocation or deep recursion)."
+    },
+    "Compile Error": {
+      "normalized": "compile_error",
+      "category": "compilation",
+      "notes": "Failed to compile. Retained in master dataset for compiler diagnostics / separate syntax branch; excluded from algorithmic correctness configs A and B."
+    },
+    "WA: Presentation Error": {
+      "normalized": "presentation_error",
+      "category": "formatting",
+      "notes": "Output formatting mismatch (whitespace/newlines). Excluded from A and B due to ambiguous boundary with logic errors."
+    },
+    "Output Limit Exceeded": {
+      "normalized": "output_limit_exceeded",
+      "category": "resource_limit",
+      "notes": "Rare verdict (0.01% of dataset) where stdout exceeded limit. Excluded from A and B."
+    },
+    "Judge Not Available": {
+      "normalized": "judge_error",
+      "category": "infrastructure",
+      "notes": "Judge infrastructure error, not a submission defect. Excluded."
+    },
+    "Query Limit Exceeded": {
+      "normalized": "query_limit_exceeded",
+      "category": "interactive_limit",
+      "notes": "Interactive problem query limit exceeded (0.001%). Excluded."
+    },
+    "Internal error": {
+      "normalized": "judge_error",
+      "category": "infrastructure",
+      "notes": "Judge internal error, not a submission defect. Excluded."
+    },
+    "Judge System Error": {
+      "normalized": "judge_error",
+      "category": "infrastructure",
+      "notes": "Judge system error, not a submission defect. Excluded."
+    }
+  },
+  "configs": {
+    "config_a": {
+      "aliases": ["a", "binary", "config_a"],
+      "name": "Binary Classification (Accepted vs Defective)",
+      "classes": ["accepted", "defective"],
+      "mapping": {
+        "Accepted": "accepted",
+        "accepted": "accepted",
+        "Wrong Answer": "defective",
+        "wrong_answer": "defective",
+        "Runtime Error": "defective",
+        "runtime_error": "defective",
+        "Time Limit Exceeded": "defective",
+        "time_limit_exceeded": "defective",
+        "Memory Limit Exceeded": "defective",
+        "memory_limit_exceeded": "defective"
+      },
+      "excluded_verdicts": [
+        "Compile Error",
+        "WA: Presentation Error",
+        "Output Limit Exceeded",
+        "Judge Not Available",
+        "Query Limit Exceeded",
+        "Internal error",
+        "Judge System Error"
+      ],
+      "rationale": "Separates algorithmically accepted submissions from defective compilable submissions (WA, RE, TLE, MLE). Compile Error is retained in the master dataset for compiler diagnostics rather than conflated with algorithmic correctness."
+    },
+    "config_b": {
+      "aliases": ["b", "three_class", "3class", "config_b"],
+      "name": "Three-Class Classification (Accepted vs Wrong Answer vs Runtime/TLE)",
+      "classes": ["accepted", "wrong_answer", "runtime_or_tle"],
+      "mapping": {
+        "Accepted": "accepted",
+        "accepted": "accepted",
+        "Wrong Answer": "wrong_answer",
+        "wrong_answer": "wrong_answer",
+        "Runtime Error": "runtime_or_tle",
+        "runtime_error": "runtime_or_tle",
+        "Time Limit Exceeded": "runtime_or_tle",
+        "time_limit_exceeded": "runtime_or_tle"
+      },
+      "excluded_verdicts": [
+        "Compile Error",
+        "Memory Limit Exceeded",
+        "WA: Presentation Error",
+        "Output Limit Exceeded",
+        "Judge Not Available",
+        "Query Limit Exceeded",
+        "Internal error",
+        "Judge System Error"
+      ],
+      "rationale": "Distinguishes correct submissions (accepted), logic/output errors (wrong_answer), and execution/complexity failures (runtime_or_tle = RE + TLE). Compile Error is kept in master data for compiler diagnostics; MLE and Presentation Error are excluded to avoid ambiguous merging."
+    }
+  }
+}

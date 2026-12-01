@@ -1,0 +1,35 @@
+{
+  "model_type": "codebert",
+  "model_version": "codebert-v2-static",
+  "use_static_features": true,
+  "labels": [
+    "accepted",
+    "runtime_or_tle",
+    "wrong_answer"
+  ],
+  "max_length": 256,
+  "label_config": "config_b",
+  "pooling": "mean",
+  "hidden_size": 768,
+  "static_feature_dim": 16,
+  "static_feature_names": [
+    "lines_of_code",
+    "char_count",
+    "header_count",
+    "macro_count",
+    "cyclomatic_complexity",
+    "loop_count",
+    "max_loop_nesting_depth",
+    "max_brace_depth",
+    "max_alloc_size_log1p",
+    "total_alloc_size_log1p",
+    "alloc_count",
+    "recursion_present",
+    "pointer_mem_ops",
+    "fast_io_flag",
+    "long_long_flag",
+    "syntax_balance_diff"
+  ],
+  "mlp_hidden_size": 256,
+  "scaler_file": "scaler.json"
+}

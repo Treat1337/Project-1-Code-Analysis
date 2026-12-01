@@ -1,0 +1,12 @@
+{
+  "model_type": "codebert",
+  "model_version": "codebert-v1-baseline",
+  "use_static_features": false,
+  "labels": [
+    "accepted",
+    "runtime_or_tle",
+    "wrong_answer"
+  ],
+  "max_length": 256,
+  "label_config": "config_b"
+}

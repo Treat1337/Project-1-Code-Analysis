@@ -95,6 +95,17 @@ def main() -> int:
         default=0,
         help="Maximum samples per label for a CodeNet directory; 0 means no cap",
     )
+    parser.add_argument("--label-config", default=None, help="config_a (binary), config_b (three_class), or legacy")
+    parser.add_argument("--eval-mode", choices=["unseen_problem", "known_problem"], default="unseen_problem")
+    parser.add_argument(
+        "--balance-strategy",
+        choices=["none", "class_weight", "mild_undersample", "mild_hybrid"],
+        default="none",
+    )
+    parser.add_argument("--val-size", type=float, default=0.15)
+    parser.add_argument("--test-size", type=float, default=0.15)
+    parser.add_argument("--use-static-features", action="store_true")
+    parser.add_argument("--pooling", choices=["mean", "cls"], default="mean")
     args = parser.parse_args()
     args.dataset = args.dataset or default_dataset()
     args.dataset = args.dataset.resolve()
@@ -130,7 +141,17 @@ def main() -> int:
         str(args.dataset),
         "--output-dir",
         str(args.output_dir),
+        "--eval-mode",
+        args.eval_mode,
+        "--balance-strategy",
+        args.balance_strategy,
+        "--val-size",
+        str(args.val_size),
+        "--test-size",
+        str(args.test_size),
     ]
+    if args.label_config:
+        common_args.extend(["--label-config", args.label_config])
     if args.dataset.is_dir():
         common_args.extend(
             [
@@ -165,8 +186,12 @@ def main() -> int:
             model_args[model_args.index(str(args.output_dir))] = str(args.output_dir / "classifier")
         elif script_name == "train_codebert.py":
             model_args.extend(codebert_args)
+            if args.use_static_features:
+                model_args.extend(["--use-static-features", "--pooling", args.pooling])
         else:
             model_args.extend(neural_args)
+            if args.use_static_features:
+                model_args.append("--use-static-features")
         command = [sys.executable, str(PROJECT_ROOT / "scripts" / script_name), *model_args]
         result = subprocess.run(command, cwd=PROJECT_ROOT, check=False)
         if result.returncode:

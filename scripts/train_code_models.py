@@ -5,6 +5,7 @@ import copy
 import json
 import random
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -22,11 +23,14 @@ from sklearn.metrics import (
     classification_report,
     confusion_matrix,
     f1_score,
+    precision_score,
+    recall_score,
 )
 from sklearn.utils.class_weight import compute_class_weight
 from torch import Tensor, nn
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import ReduceLROnPlateau
+from torch.utils.data import DataLoader
 from transformers import (
     AutoModelForSequenceClassification,
     AutoTokenizer,
@@ -34,6 +38,10 @@ from transformers import (
 )
 
 from app.services.astnn_model import (
+    ASTNN_BASELINE_VERSION,
+    ASTNN_EMBEDDING_SIZE,
+    ASTNN_HIDDEN_SIZE,
+    ASTNN_STATIC_VERSION,
     ASTNNClassifier,
     ASTNN_UNKNOWN_TOKEN,
     build_ast_vocabulary,
@@ -42,12 +50,31 @@ from app.services.astnn_model import (
     extract_ast_token_sequences,
     pretrain_ast_word2vec,
 )
-from app.services.codebert_model import CODEBERT_MODEL
+from app.services.code_preprocessing import STATIC_FEATURE_NAMES, StaticFeatureScaler
+from app.services.codebert_model import (
+    CODEBERT_BASELINE_VERSION,
+    CODEBERT_MODEL,
+    CODEBERT_STATIC_VERSION,
+    CodeBERTWithStaticFeatures,
+    VALID_POOLING_MODES,
+)
+from scripts.torch_datasets import (
+    ASTNNDataset,
+    CodeBERTDataset,
+    collate_astnn_batch,
+    extract_and_cache_static_features,
+    make_codebert_collate_fn,
+)
 from scripts.codenet_dataset import (
+    VALID_BALANCE_STRATEGIES,
+    VALID_EVAL_MODES,
     balance_train_indices,
+    compute_label_distribution,
     format_model_text,
     load_examples as load_dataset_examples,
+    resolve_label_config_name,
     split_dataset_indices,
+    summarize_split,
 )
 
 
@@ -59,14 +86,19 @@ def load_examples(
     io_workers: int = 8,
     max_per_label: int = 0,
     include_rare_labels: bool = False,
+    label_config: str | None = None,
 ) -> list[dict[str, str]]:
     examples = [
         {
             "code": (row.get("code") or "").strip(),
             "raw_code": (row.get("raw_code") or row.get("code") or ""),
             "label": (row.get("label") or "").strip(),
+            "raw_status": (row.get("raw_status") or row.get("label") or "").strip(),
             "compiler_message": (row.get("compiler_message") or "").strip(),
             "problem_id": (row.get("problem_id") or "").strip(),
+            "submission_id": (row.get("submission_id") or "").strip(),
+            "raw_hash": (row.get("raw_hash") or "").strip(),
+            "normalized_hash": (row.get("normalized_hash") or "").strip(),
             "problem_description": (row.get("problem_description") or "").strip(),
             "sample_input": (row.get("sample_input") or "").strip(),
             "sample_output": (row.get("sample_output") or "").strip(),
@@ -79,6 +111,7 @@ def load_examples(
             seed=seed,
             io_workers=io_workers,
             include_rare_labels=include_rare_labels,
+            label_config=label_config,
         )
         if (row.get("code") or "").strip() and (row.get("label") or "").strip()
     ]
@@ -124,8 +157,17 @@ def _print_and_build_report(
     predicted_labels: list[str],
     classes: list[str],
     epoch_history: list[dict[str, Any]],
+    extra_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     acc = round(accuracy_score(true_labels, predicted_labels), 4)
+    macro_prec = round(
+        precision_score(true_labels, predicted_labels, labels=classes, average="macro", zero_division=0),
+        4,
+    )
+    macro_rec = round(
+        recall_score(true_labels, predicted_labels, labels=classes, average="macro", zero_division=0),
+        4,
+    )
     macro_f1 = round(
         f1_score(true_labels, predicted_labels, labels=classes, average="macro", zero_division=0),
         4,
@@ -145,63 +187,70 @@ def _print_and_build_report(
         output_dict=True,
         zero_division=0,
     )
-    print(f"\n[{model_name.upper()}] Test Accuracy={acc:.4f} | Test Macro-F1={macro_f1:.4f}", flush=True)
+    print(
+        f"\n[{model_name.upper()}] Test Accuracy={acc:.4f} | Macro-P={macro_prec:.4f} | "
+        f"Macro-R={macro_rec:.4f} | Macro-F1={macro_f1:.4f}",
+        flush=True,
+    )
     print(f"[{model_name.upper()}] Confusion Matrix (labels={classes}):", flush=True)
     print(cm, flush=True)
     print(f"[{model_name.upper()}] Classification Report:\n{cls_report_text}", flush=True)
 
-    return {
+    payload: dict[str, Any] = {
         "model": model_name,
         "accuracy": acc,
+        "macro_precision": macro_prec,
+        "macro_recall": macro_rec,
         "macro_f1": macro_f1,
         "labels": classes,
         "confusion_matrix": cm.tolist(),
         "classification_report": cls_report_dict,
         "epoch_history": epoch_history,
     }
+    if extra_metadata:
+        payload.update(extra_metadata)
+    return payload
 
 
 def _evaluate_codebert(
     model: nn.Module,
-    tokenizer: Any,
-    examples: list[dict[str, str]],
-    indices: list[int],
+    loader: DataLoader[dict[str, Any]],
+    true_labels: list[str],
     classes: list[str],
-    label_ids: dict[str, int],
-    weights: Tensor,
+    weights: Tensor | None,
     device: torch.device,
-    batch_size: int,
-    max_length: int,
     use_amp: bool,
-) -> tuple[float, float, float, list[str]]:
+    use_static_features: bool,
+) -> tuple[float, float, float, list[str], float]:
     model.eval()
     total_loss = 0.0
     batch_count = 0
     predictions: list[str] = []
-    true_labels = [examples[i]["label"] for i in indices]
+    infer_start = time.perf_counter()
     with torch.no_grad():
-        for batch_idx in _batches(indices, batch_size, shuffle=False):
-            texts = [_model_text(examples[i], strip_boilerplate=True) for i in batch_idx]
-            inputs = tokenizer(
-                texts,
-                return_tensors="pt",
-                padding=True,
-                truncation=True,
-                max_length=max_length,
-            ).to(device)
-            targets = torch.tensor(
-                [label_ids[examples[i]["label"]] for i in batch_idx], device=device
-            )
+        for batch in loader:
+            input_ids = batch["input_ids"].to(device)
+            attention_mask = batch["attention_mask"].to(device)
+            targets = batch["labels"].to(device)
             with torch.amp.autocast("cuda", enabled=use_amp):
-                logits = model(**inputs).logits
+                if use_static_features:
+                    static_feats = batch["static_features"].to(device)
+                    logits = model(
+                        input_ids=input_ids,
+                        attention_mask=attention_mask,
+                        static_features=static_feats,
+                    )["logits"]
+                else:
+                    logits = model(input_ids=input_ids, attention_mask=attention_mask).logits
                 loss = nn.functional.cross_entropy(logits, targets, weight=weights)
             total_loss += float(loss.detach())
             batch_count += 1
             predictions.extend(classes[idx] for idx in logits.argmax(dim=-1).tolist())
+    infer_sec = time.perf_counter() - infer_start
     avg_loss = total_loss / max(1, batch_count)
     acc = accuracy_score(true_labels, predictions)
     macro_f1 = f1_score(true_labels, predictions, labels=classes, average="macro", zero_division=0)
-    return avg_loss, acc, macro_f1, predictions
+    return avg_loss, acc, macro_f1, predictions, infer_sec
 
 
 def train_codebert(
@@ -217,18 +266,64 @@ def train_codebert(
     max_length: int,
     model_name: str,
     lr: float = 2e-5,
+    use_class_weights: bool = False,
+    use_static_features: bool = False,
+    pooling: str = "mean",
+    extra_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     tokenizer = AutoTokenizer.from_pretrained(model_name)
-    model = AutoModelForSequenceClassification.from_pretrained(
-        model_name,
-        num_labels=len(classes),
-        id2label=dict(enumerate(classes)),
-        label2id={label: index for index, label in enumerate(classes)},
-    ).to(device)
+    model_dir = output_dir / "codebert"
+    model_dir.mkdir(parents=True, exist_ok=True)
+
+    # Extract and scale 16 static features (fit scaler strictly on train_indices)
+    raw_static = extract_and_cache_static_features(
+        examples, cache_path=output_dir / "static_features_cache.json"
+    )
+    feature_scaler: StaticFeatureScaler | None = None
+    if use_static_features:
+        feature_scaler = StaticFeatureScaler().fit(raw_static[train_indices])
+        scaled_static = feature_scaler.transform(raw_static)
+        model: nn.Module = CodeBERTWithStaticFeatures(
+            model_name,
+            num_classes=len(classes),
+            static_feature_dim=len(STATIC_FEATURE_NAMES),
+            pooling=pooling,
+        ).to(device)
+        model_version = CODEBERT_STATIC_VERSION
+    else:
+        scaled_static = raw_static
+        model = AutoModelForSequenceClassification.from_pretrained(
+            model_name,
+            num_labels=len(classes),
+            id2label=dict(enumerate(classes)),
+            label2id={label: index for index, label in enumerate(classes)},
+        ).to(device)
+        model_version = CODEBERT_BASELINE_VERSION
 
     # Ensure all encoder and classification head layers are unfrozen
     for param in model.parameters():
         param.requires_grad = True
+
+    label_ids = {label: index for index, label in enumerate(classes)}
+    collate_fn = make_codebert_collate_fn(tokenizer, max_length)
+    train_ds = CodeBERTDataset(
+        [_model_text(examples[i], strip_boilerplate=True) for i in train_indices],
+        scaled_static[train_indices],
+        [label_ids[examples[i]["label"]] for i in train_indices],
+    )
+    val_ds = CodeBERTDataset(
+        [_model_text(examples[i], strip_boilerplate=True) for i in val_indices],
+        scaled_static[val_indices],
+        [label_ids[examples[i]["label"]] for i in val_indices],
+    )
+    test_ds = CodeBERTDataset(
+        [_model_text(examples[i], strip_boilerplate=True) for i in test_indices],
+        scaled_static[test_indices],
+        [label_ids[examples[i]["label"]] for i in test_indices],
+    )
+    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, collate_fn=collate_fn)
+    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, collate_fn=collate_fn)
+    test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False, collate_fn=collate_fn)
 
     no_decay = ("bias", "LayerNorm.weight", "LayerNorm.bias")
     optimizer_grouped_parameters = [
@@ -246,54 +341,62 @@ def train_codebert(
         },
     ]
     optimizer = AdamW(optimizer_grouped_parameters, lr=lr)
-    steps_per_epoch = max(1, (len(train_indices) + batch_size - 1) // batch_size)
+    steps_per_epoch = max(1, len(train_loader))
     total_steps = steps_per_epoch * epochs
     warmup_steps = max(1, int(0.1 * total_steps))
     scheduler = get_linear_schedule_with_warmup(
         optimizer, num_warmup_steps=warmup_steps, num_training_steps=total_steps
     )
     use_amp = device.type == "cuda"
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    grad_scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
-    label_ids = {label: index for index, label in enumerate(classes)}
-    weights = _class_weights([examples[i]["label"] for i in train_indices], classes, device)
+    weights = (
+        _class_weights([examples[i]["label"] for i in train_indices], classes, device)
+        if use_class_weights
+        else None
+    )
+
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+    train_start = time.perf_counter()
 
     best_val_f1 = -1.0
     best_state: dict[str, Tensor] | None = None
     epoch_history: list[dict[str, Any]] = []
+    val_true = [examples[i]["label"] for i in val_indices]
 
     for epoch in range(epochs):
         model.train()
         total_loss = 0.0
         batch_count = 0
         processed = 0
-        progress_interval = max(1, len(train_indices) // (batch_size * 10))
-        for indices in _batches(train_indices, batch_size, shuffle=True):
-            texts = [_model_text(examples[i], strip_boilerplate=True) for i in indices]
-            inputs = tokenizer(
-                texts,
-                return_tensors="pt",
-                padding=True,
-                truncation=True,
-                max_length=max_length,
-            ).to(device)
-            targets = torch.tensor(
-                [label_ids[examples[i]["label"]] for i in indices], device=device
-            )
+        progress_interval = max(1, len(train_loader) // 10)
+        for batch in train_loader:
+            input_ids = batch["input_ids"].to(device)
+            attention_mask = batch["attention_mask"].to(device)
+            targets = batch["labels"].to(device)
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", enabled=use_amp):
-                logits = model(**inputs).logits
+                if use_static_features:
+                    static_feats = batch["static_features"].to(device)
+                    logits = model(
+                        input_ids=input_ids,
+                        attention_mask=attention_mask,
+                        static_features=static_feats,
+                    )["logits"]
+                else:
+                    logits = model(input_ids=input_ids, attention_mask=attention_mask).logits
                 loss = nn.functional.cross_entropy(logits, targets, weight=weights)
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
+            grad_scaler.scale(loss).backward()
+            grad_scaler.unscale_(optimizer)
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            scaler.step(optimizer)
-            scaler.update()
+            grad_scaler.step(optimizer)
+            grad_scaler.update()
             scheduler.step()
 
             total_loss += float(loss.detach())
             batch_count += 1
-            processed += len(indices)
+            processed += targets.size(0)
             if batch_count % progress_interval == 0 or processed == len(train_indices):
                 print(
                     f"CodeBERT | epoch {epoch + 1}/{epochs} | "
@@ -303,9 +406,8 @@ def train_codebert(
                 )
 
         train_loss = total_loss / max(1, batch_count)
-        val_loss, val_acc, val_f1, _ = _evaluate_codebert(
-            model, tokenizer, examples, val_indices, classes, label_ids, weights, device,
-            batch_size, max_length, use_amp,
+        val_loss, val_acc, val_f1, _, _ = _evaluate_codebert(
+            model, val_loader, val_true, classes, weights, device, use_amp, use_static_features
         )
         epoch_record = {
             "epoch": epoch + 1,
@@ -325,31 +427,63 @@ def train_codebert(
             best_val_f1 = val_f1
             best_state = copy.deepcopy(model.state_dict())
 
+    training_time_sec = round(time.perf_counter() - train_start, 3)
     if best_state is not None:
         model.load_state_dict(best_state)
 
-    _, _, _, predictions = _evaluate_codebert(
-        model, tokenizer, examples, test_indices, classes, label_ids, weights, device,
-        batch_size, max_length, use_amp,
+    test_true = [examples[i]["label"] for i in test_indices]
+    _, _, _, predictions, infer_sec = _evaluate_codebert(
+        model, test_loader, test_true, classes, weights, device, use_amp, use_static_features
+    )
+    peak_cuda_mb = (
+        round(torch.cuda.max_memory_allocated(device) / (1024 * 1024), 2)
+        if device.type == "cuda"
+        else 0.0
     )
 
-    model_dir = output_dir / "codebert"
-    model_dir.mkdir(parents=True, exist_ok=True)
-    model.save_pretrained(model_dir)
     tokenizer.save_pretrained(model_dir)
-    (model_dir / "model.json").write_text(
-        json.dumps(
-            {"model_type": "codebert", "labels": classes, "max_length": max_length},
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+    model_meta: dict[str, Any] = {
+        "model_type": "codebert",
+        "model_version": model_version,
+        "use_static_features": use_static_features,
+        "labels": classes,
+        "max_length": max_length,
+        "label_config": (extra_metadata or {}).get("label_config", "legacy"),
+    }
+    if use_static_features and feature_scaler is not None:
+        assert isinstance(model, CodeBERTWithStaticFeatures)
+        model.save_checkpoint(model_dir)
+        feature_scaler.save(model_dir / "scaler.json")
+        model_meta.update(
+            {
+                "pooling": pooling,
+                "hidden_size": model.hidden_size,
+                "static_feature_dim": len(STATIC_FEATURE_NAMES),
+                "static_feature_names": list(STATIC_FEATURE_NAMES),
+                "mlp_hidden_size": model.mlp_hidden_size,
+                "scaler_file": "scaler.json",
+            }
+        )
+    else:
+        model.save_pretrained(model_dir)
+
+    (model_dir / "model.json").write_text(json.dumps(model_meta, indent=2), encoding="utf-8")
+    merged_meta = {
+        **(extra_metadata or {}),
+        "model_version": model_version,
+        "use_static_features": use_static_features,
+        "pooling": pooling if use_static_features else "cls_hf_head",
+        "training_time_sec": training_time_sec,
+        "inference_time_sec": round(infer_sec, 4),
+        "peak_cuda_memory_mb": peak_cuda_mb,
+    }
     metrics = _print_and_build_report(
         "codebert",
-        [examples[i]["label"] for i in test_indices],
+        test_true,
         predictions,
         classes,
         epoch_history,
+        extra_metadata=merged_meta,
     )
     (model_dir / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
     return metrics
@@ -357,34 +491,32 @@ def train_codebert(
 
 def _evaluate_astnn(
     model: nn.Module,
-    encoded: list[list[Any]],
-    examples: list[dict[str, str]],
-    indices: list[int],
+    loader: DataLoader[dict[str, Any]],
+    true_labels: list[str],
     classes: list[str],
-    label_ids: dict[str, int],
-    weights: Tensor,
+    weights: Tensor | None,
     device: torch.device,
-    batch_size: int,
-) -> tuple[float, float, float, list[str]]:
+    use_static_features: bool,
+) -> tuple[float, float, float, list[str], float]:
     model.eval()
     total_loss = 0.0
     batch_count = 0
     predictions: list[str] = []
-    true_labels = [examples[i]["label"] for i in indices]
+    infer_start = time.perf_counter()
     with torch.no_grad():
-        for batch_idx in _batches(indices, batch_size, shuffle=False):
-            targets = torch.tensor(
-                [label_ids[examples[i]["label"]] for i in batch_idx], device=device
-            )
-            logits = model([encoded[i] for i in batch_idx])
+        for batch in loader:
+            targets = batch["labels"].to(device)
+            static_feats = batch["static_features"].to(device) if use_static_features else None
+            logits = model(batch["ast_trees"], static_features=static_feats)
             loss = nn.functional.cross_entropy(logits, targets, weight=weights)
             total_loss += float(loss.detach())
             batch_count += 1
             predictions.extend(classes[idx] for idx in logits.argmax(dim=-1).tolist())
+    infer_sec = time.perf_counter() - infer_start
     avg_loss = total_loss / max(1, batch_count)
     acc = accuracy_score(true_labels, predictions)
     macro_f1 = f1_score(true_labels, predictions, labels=classes, average="macro", zero_division=0)
-    return avg_loss, acc, macro_f1, predictions
+    return avg_loss, acc, macro_f1, predictions, infer_sec
 
 
 def train_astnn(
@@ -397,6 +529,9 @@ def train_astnn(
     device: torch.device,
     epochs: int,
     batch_size: int,
+    use_class_weights: bool = False,
+    use_static_features: bool = False,
+    extra_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     print("ASTNN | initializing tree-sitter-cpp parser and AST vocabulary...", flush=True)
     parser = create_cpp_parser()
@@ -430,37 +565,81 @@ def train_astnn(
     if not valid_train or not valid_val or not valid_test:
         raise ValueError("ASTNN has insufficient samples after dropping empty ASTs.")
 
+    raw_static = extract_and_cache_static_features(
+        examples, cache_path=output_dir / "static_features_cache.json"
+    )
+    feature_scaler: StaticFeatureScaler | None = None
+    if use_static_features:
+        feature_scaler = StaticFeatureScaler().fit(raw_static[valid_train])
+        scaled_static = feature_scaler.transform(raw_static)
+        static_dim = len(STATIC_FEATURE_NAMES)
+        model_version = ASTNN_STATIC_VERSION
+    else:
+        scaled_static = raw_static
+        static_dim = 0
+        model_version = ASTNN_BASELINE_VERSION
+
+    label_ids = {label: index for index, label in enumerate(classes)}
+    train_ds = ASTNNDataset(
+        [encoded[i] for i in valid_train],
+        scaled_static[valid_train],
+        [label_ids[examples[i]["label"]] for i in valid_train],
+    )
+    val_ds = ASTNNDataset(
+        [encoded[i] for i in valid_val],
+        scaled_static[valid_val],
+        [label_ids[examples[i]["label"]] for i in valid_val],
+    )
+    test_ds = ASTNNDataset(
+        [encoded[i] for i in valid_test],
+        scaled_static[valid_test],
+        [label_ids[examples[i]["label"]] for i in valid_test],
+    )
+    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, collate_fn=collate_astnn_batch)
+    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, collate_fn=collate_astnn_batch)
+    test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False, collate_fn=collate_astnn_batch)
+
     model = ASTNNClassifier(
-        len(vocabulary), len(classes), pretrained_embeddings=w2v_weights
+        len(vocabulary),
+        len(classes),
+        pretrained_embeddings=w2v_weights,
+        static_feature_dim=static_dim,
     ).to(device)
     optimizer = AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
     scheduler = ReduceLROnPlateau(optimizer, mode="max", factor=0.5, patience=1)
-    label_ids = {label: index for index, label in enumerate(classes)}
-    weights = _class_weights([examples[i]["label"] for i in valid_train], classes, device)
+    weights = (
+        _class_weights([examples[i]["label"] for i in valid_train], classes, device)
+        if use_class_weights
+        else None
+    )
+
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+    train_start = time.perf_counter()
 
     best_val_f1 = -1.0
     best_state: dict[str, Tensor] | None = None
     epoch_history: list[dict[str, Any]] = []
+    val_true = [examples[i]["label"] for i in valid_val]
 
     for epoch in range(epochs):
         model.train()
         total_loss = 0.0
         batch_count = 0
         processed = 0
-        progress_interval = max(1, len(valid_train) // (batch_size * 10))
-        for indices in _batches(valid_train, batch_size, shuffle=True):
-            targets = torch.tensor(
-                [label_ids[examples[i]["label"]] for i in indices], device=device
-            )
+        progress_interval = max(1, len(train_loader) // 10)
+        for batch in train_loader:
+            targets = batch["labels"].to(device)
+            static_feats = batch["static_features"].to(device) if use_static_features else None
             optimizer.zero_grad(set_to_none=True)
-            logits = model([encoded[i] for i in indices])
+            logits = model(batch["ast_trees"], static_features=static_feats)
             loss = nn.functional.cross_entropy(logits, targets, weight=weights)
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
             total_loss += float(loss.detach())
             batch_count += 1
-            processed += len(indices)
+            processed += targets.size(0)
             if batch_count % progress_interval == 0 or processed == len(valid_train):
                 print(
                     f"ASTNN | epoch {epoch + 1}/{epochs} | "
@@ -470,8 +649,8 @@ def train_astnn(
                 )
 
         train_loss = total_loss / max(1, batch_count)
-        val_loss, val_acc, val_f1, _ = _evaluate_astnn(
-            model, encoded, examples, valid_val, classes, label_ids, weights, device, batch_size
+        val_loss, val_acc, val_f1, _, _ = _evaluate_astnn(
+            model, val_loader, val_true, classes, weights, device, use_static_features
         )
         scheduler.step(val_f1)
         epoch_record = {
@@ -494,34 +673,61 @@ def train_astnn(
             best_val_f1 = val_f1
             best_state = copy.deepcopy(model.state_dict())
 
+    training_time_sec = round(time.perf_counter() - train_start, 3)
     if best_state is not None:
         model.load_state_dict(best_state)
 
-    _, _, _, predictions = _evaluate_astnn(
-        model, encoded, examples, valid_test, classes, label_ids, weights, device, batch_size
+    test_true = [examples[i]["label"] for i in valid_test]
+    _, _, _, predictions, infer_sec = _evaluate_astnn(
+        model, test_loader, test_true, classes, weights, device, use_static_features
+    )
+    peak_cuda_mb = (
+        round(torch.cuda.max_memory_allocated(device) / (1024 * 1024), 2)
+        if device.type == "cuda"
+        else 0.0
     )
 
     model_dir = output_dir / "astnn"
     model_dir.mkdir(parents=True, exist_ok=True)
     torch.save(model.state_dict(), model_dir / "model.pt")
-    (model_dir / "model.json").write_text(
-        json.dumps(
+    model_meta: dict[str, Any] = {
+        "model_type": "astnn",
+        "model_version": model_version,
+        "use_static_features": use_static_features,
+        "hidden_size": ASTNN_HIDDEN_SIZE,
+        "embedding_size": ASTNN_EMBEDDING_SIZE,
+        "labels": classes,
+        "vocabulary": vocabulary,
+        "unknown_token": ASTNN_UNKNOWN_TOKEN,
+        "label_config": (extra_metadata or {}).get("label_config", "legacy"),
+    }
+    if use_static_features and feature_scaler is not None:
+        feature_scaler.save(model_dir / "scaler.json")
+        model_meta.update(
             {
-                "model_type": "astnn",
-                "labels": classes,
-                "vocabulary": vocabulary,
-                "unknown_token": ASTNN_UNKNOWN_TOKEN,
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+                "static_feature_dim": len(STATIC_FEATURE_NAMES),
+                "static_feature_names": list(STATIC_FEATURE_NAMES),
+                "mlp_hidden_size": 128,
+                "scaler_file": "scaler.json",
+            }
+        )
+    (model_dir / "model.json").write_text(json.dumps(model_meta, indent=2), encoding="utf-8")
+
+    merged_meta = {
+        **(extra_metadata or {}),
+        "model_version": model_version,
+        "use_static_features": use_static_features,
+        "training_time_sec": training_time_sec,
+        "inference_time_sec": round(infer_sec, 4),
+        "peak_cuda_memory_mb": peak_cuda_mb,
+    }
     metrics = _print_and_build_report(
         "astnn",
-        [examples[i]["label"] for i in valid_test],
+        test_true,
         predictions,
         classes,
         epoch_history,
+        extra_metadata=merged_meta,
     )
     (model_dir / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
     return metrics
@@ -553,8 +759,25 @@ def main(default_model: str | None = None) -> None:
         parser.add_argument("--max-length", type=int, default=512)
         parser.add_argument("--codebert-model", default=CODEBERT_MODEL)
         parser.add_argument("--codebert-lr", type=float, default=2e-5)
+        parser.add_argument("--pooling", choices=list(VALID_POOLING_MODES), default="mean")
+    parser.add_argument(
+        "--use-static-features",
+        action="store_true",
+        help="Concatenate standardized 16 static C++ features into the classification head.",
+    )
+    parser.add_argument(
+        "--max-samples",
+        type=int,
+        default=0,
+        help="Optional deterministic cap on total examples loaded (0 = all); useful for controlled ablations.",
+    )
     parser.add_argument("--device", default=None, help="Defaults to CUDA when available, otherwise CPU")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--label-config", default=None, help="config_a (binary), config_b (three_class), or legacy")
+    parser.add_argument("--eval-mode", choices=list(VALID_EVAL_MODES), default="unseen_problem")
+    parser.add_argument("--balance-strategy", choices=list(VALID_BALANCE_STRATEGIES), default="none")
+    parser.add_argument("--val-size", type=float, default=0.15)
+    parser.add_argument("--test-size", type=float, default=0.15)
     parser.add_argument("--folder-fraction", type=float, default=1.0)
     parser.add_argument("--folder-batch-size", type=int, default=50)
     parser.add_argument("--io-workers", type=int, default=8)
@@ -585,6 +808,7 @@ def main(default_model: str | None = None) -> None:
         parser.error("CUDA requested but not available in PyTorch.")
     print(f"Training device: {device}", flush=True)
 
+    resolved_config = resolve_label_config_name(args.label_config)
     examples = load_examples(
         args.dataset,
         args.folder_fraction,
@@ -593,40 +817,77 @@ def main(default_model: str | None = None) -> None:
         args.io_workers,
         args.max_per_label,
         include_rare_labels=args.include_rare_labels,
+        label_config=resolved_config,
     )
+    if args.max_samples > 0 and len(examples) > args.max_samples:
+        rng = random.Random(args.seed)
+        chosen = sorted(rng.sample(range(len(examples)), args.max_samples))
+        examples = [examples[i] for i in chosen]
+        print(f"Deterministically sampled {len(examples)} examples (--max-samples {args.max_samples})", flush=True)
     raw_train_idx, val_idx, test_idx, split_name = split_dataset_indices(
-        examples, val_size=0.1, test_size=0.2, seed=args.seed
+        examples,
+        val_size=args.val_size,
+        test_size=args.test_size,
+        seed=args.seed,
+        eval_mode=args.eval_mode,
     )
-    train_idx = balance_train_indices(raw_train_idx, examples, seed=args.seed)
+    dist_before = compute_label_distribution(raw_train_idx, examples)
+    train_idx = balance_train_indices(
+        raw_train_idx, examples, seed=args.seed, strategy=args.balance_strategy
+    )
+    dist_after = compute_label_distribution(train_idx, examples)
+    split_summary = summarize_split(examples, raw_train_idx, val_idx, test_idx, split_name)
     classes = sorted({sample["label"] for sample in examples})
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    extra_meta: dict[str, Any] = {
+        "label_config": resolved_config or "legacy",
+        "eval_mode": args.eval_mode,
+        "balance_strategy": args.balance_strategy,
+        "split": split_name,
+        "split_summary": split_summary,
+        "distribution_before_sampling": dist_before,
+        "distribution_after_sampling": dist_after,
+    }
     report: dict[str, Any] = {
         "dataset": str(args.dataset),
+        "label_config": resolved_config or "legacy",
+        "eval_mode": args.eval_mode,
+        "balance_strategy": args.balance_strategy,
         "sample_count": len(examples),
         "train_count": len(train_idx),
+        "raw_train_count": len(raw_train_idx),
         "val_count": len(val_idx),
         "test_count": len(test_idx),
         "split": split_name,
+        "split_summary": split_summary,
+        "distribution_before_sampling": dist_before,
+        "distribution_after_sampling": dist_after,
         "labels": classes,
         "device": str(device),
         "results": [],
     }
     print(
-        f"Dataset ({split_name}): total={len(examples)} | "
-        f"train={len(train_idx)} (balanced from {len(raw_train_idx)}) | "
+        f"Dataset ({split_name} | config={resolved_config or 'legacy'} | balance={args.balance_strategy}): "
+        f"total={len(examples)} | train={len(train_idx)} (from {len(raw_train_idx)}) | "
         f"val={len(val_idx)} | test={len(test_idx)} | labels={classes}",
         flush=True,
     )
 
+    use_cw = args.balance_strategy == "class_weight"
+    pooling = getattr(args, "pooling", "mean")
     trainers = {
         "codebert": lambda: train_codebert(
             examples, train_idx, val_idx, test_idx, classes, args.output_dir,
             device, args.epochs, args.batch_size, args.max_length, args.codebert_model,
-            lr=args.codebert_lr,
+            lr=args.codebert_lr, use_class_weights=use_cw,
+            use_static_features=args.use_static_features, pooling=pooling,
+            extra_metadata=extra_meta,
         ),
         "astnn": lambda: train_astnn(
             examples, train_idx, val_idx, test_idx, classes, args.output_dir,
             device, args.epochs, args.batch_size,
+            use_class_weights=use_cw, use_static_features=args.use_static_features,
+            extra_metadata=extra_meta,
         ),
     }
     model_selection = default_model or args.model

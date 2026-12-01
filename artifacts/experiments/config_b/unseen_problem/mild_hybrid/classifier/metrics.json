@@ -1,0 +1,123 @@
+{
+  "model": "tfidf_static_logistic_regression",
+  "dataset": "c:\\Users\\ADMIN\\OneDrive\\M\u00e1y t\u00ednh\\tailieu\\2026.1\\Project 1\\project\\Code_Analysis\\Dataset\\processed\\codenet_cpp_master.csv",
+  "label_config": "config_b",
+  "eval_mode": "unseen_problem",
+  "balance_strategy": "mild_hybrid",
+  "sample_count": 11310,
+  "train_count": 8320,
+  "raw_train_count": 7894,
+  "val_count": 1727,
+  "test_count": 1689,
+  "split": "problem-disjoint",
+  "split_summary": {
+    "split_name": "problem-disjoint",
+    "counts": {
+      "train": 7894,
+      "val": 1727,
+      "test": 1689,
+      "total": 11310
+    },
+    "label_distribution": {
+      "train": {
+        "accepted": 4605,
+        "runtime_or_tle": 852,
+        "wrong_answer": 2437
+      },
+      "val": {
+        "accepted": 997,
+        "runtime_or_tle": 173,
+        "wrong_answer": 557
+      },
+      "test": {
+        "accepted": 997,
+        "runtime_or_tle": 149,
+        "wrong_answer": 543
+      }
+    },
+    "problem_stats": {
+      "train_unique_problems": 2608,
+      "val_unique_problems": 560,
+      "test_unique_problems": 560,
+      "train_val_problem_overlap": 0,
+      "train_test_problem_overlap": 0,
+      "val_test_problem_overlap": 0
+    },
+    "hash_overlap": {
+      "train_val": 0,
+      "train_test": 1,
+      "val_test": 0
+    }
+  },
+  "distribution_before_sampling": {
+    "accepted": 4605,
+    "runtime_or_tle": 852,
+    "wrong_answer": 2437
+  },
+  "distribution_after_sampling": {
+    "accepted": 4605,
+    "runtime_or_tle": 1278,
+    "wrong_answer": 2437
+  },
+  "labels": [
+    "accepted",
+    "runtime_or_tle",
+    "wrong_answer"
+  ],
+  "val_accuracy": 0.5721,
+  "val_macro_f1": 0.3928,
+  "accuracy": 0.5773,
+  "macro_precision": 0.4402,
+  "macro_recall": 0.3849,
+  "macro_f1": 0.3811,
+  "confusion_matrix": [
+    [
+      828,
+      12,
+      157
+    ],
+    [
+      100,
+      11,
+      38
+    ],
+    [
+      391,
+      16,
+      136
+    ]
+  ],
+  "classification_report": {
+    "accepted": {
+      "precision": 0.6277482941622441,
+      "recall": 0.8304914744232698,
+      "f1-score": 0.7150259067357513,
+      "support": 997.0
+    },
+    "runtime_or_tle": {
+      "precision": 0.28205128205128205,
+      "recall": 0.0738255033557047,
+      "f1-score": 0.11702127659574468,
+      "support": 149.0
+    },
+    "wrong_answer": {
+      "precision": 0.4108761329305136,
+      "recall": 0.2504604051565378,
+      "f1-score": 0.3112128146453089,
+      "support": 543.0
+    },
+    "accuracy": 0.5772646536412078,
+    "macro avg": {
+      "precision": 0.4402252363813466,
+      "recall": 0.38492579431183743,
+      "f1-score": 0.38108666599226826,
+      "support": 1689.0
+    },
+    "weighted avg": {
+      "precision": 0.5275289700927573,
+      "recall": 0.5772646536412078,
+      "f1-score": 0.5324485243225061,
+      "support": 1689.0
+    }
+  }
+}

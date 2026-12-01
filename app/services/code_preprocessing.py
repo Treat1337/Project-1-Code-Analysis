@@ -2,8 +2,13 @@
 from __future__ import annotations
 
 import html as html_stdlib
+import json
 import math
 import re
+from pathlib import Path
+from typing import Any, Sequence
+
+import numpy as np
 
 CPP_TOKEN_PATTERN = (
     r"[A-Za-z_]\w*|\d+|==|!=|<=|>=|&&|\|\||<<|>>|->|::|"
@@ -238,3 +243,147 @@ def extract_cpp_static_features(raw_code: str, cleaned_code: str | None = None) 
         long_long_flag,
         syntax_balance_diff,
     ]
+
+
+STATIC_FEATURE_METADATA: tuple[dict[str, str], ...] = (
+    {"name": "lines_of_code", "dtype": "float32", "range": "[0, inf)", "description": "Count of non-empty lines after comment stripping."},
+    {"name": "char_count", "dtype": "float32", "range": "[0, inf)", "description": "Total character length of cleaned C++ code."},
+    {"name": "header_count", "dtype": "float32", "range": "[0, inf)", "description": "Number of #include directives in raw source."},
+    {"name": "macro_count", "dtype": "float32", "range": "[0, inf)", "description": "Number of #define directives in raw source."},
+    {"name": "cyclomatic_complexity", "dtype": "float32", "range": "[0, inf)", "description": "1 + count of branching tokens (if, for, while, case, catch, &&, ||, ?)."},
+    {"name": "loop_count", "dtype": "float32", "range": "[0, inf)", "description": "Number of loop keywords (for, while, do)."},
+    {"name": "max_loop_nesting_depth", "dtype": "float32", "range": "[0, inf)", "description": "Maximum nesting depth of loop blocks."},
+    {"name": "max_brace_depth", "dtype": "float32", "range": "[0, inf)", "description": "Maximum curly brace nesting depth."},
+    {"name": "max_alloc_size_log1p", "dtype": "float32", "range": "[0, log1p(1e9)]", "description": "log1p of largest static array or vector allocation size."},
+    {"name": "total_alloc_size_log1p", "dtype": "float32", "range": "[0, log1p(1e10)]", "description": "log1p of sum of static array and vector allocation sizes."},
+    {"name": "alloc_count", "dtype": "float32", "range": "[0, inf)", "description": "Count of static array and vector size declarations."},
+    {"name": "recursion_present", "dtype": "float32", "range": "{0.0, 1.0}", "description": "Binary indicator whether a non-main function calls itself."},
+    {"name": "pointer_mem_ops", "dtype": "float32", "range": "[0, inf)", "description": "Count of pointer dereference and dynamic memory operations (->, new, delete, malloc, free)."},
+    {"name": "fast_io_flag", "dtype": "float32", "range": "{0.0, 1.0}", "description": "Binary indicator for sync_with_stdio, scanf, or printf."},
+    {"name": "long_long_flag", "dtype": "float32", "range": "{0.0, 1.0}", "description": "Binary indicator for 64-bit integer usage (long long or int64_t)."},
+    {"name": "syntax_balance_diff", "dtype": "float32", "range": "[0, inf)", "description": "Sum of unmatched (), {}, and [] bracket counts."},
+)
+
+
+def sanitize_static_features(
+    features: Sequence[float] | np.ndarray | None,
+    *,
+    max_abs_value: float = 1e6,
+) -> list[float]:
+    """Validate fixed 16-feature length and replace NaN/Inf/extreme values."""
+    expected_len = len(STATIC_FEATURE_NAMES)
+    if features is None:
+        return [0.0] * expected_len
+    out: list[float] = []
+    for idx in range(expected_len):
+        val = 0.0
+        if idx < len(features):
+            try:
+                num = float(features[idx])
+                if math.isfinite(num):
+                    val = max(-max_abs_value, min(max_abs_value, num))
+            except (TypeError, ValueError):
+                val = 0.0
+        out.append(val)
+    return out
+
+
+def safe_extract_static_features(
+    raw_code: str,
+    cleaned_code: str | None = None,
+) -> list[float]:
+    """Extract and sanitize the 16 static C++ features consistently for training and inference."""
+    try:
+        feats = extract_cpp_static_features(raw_code or "", cleaned_code=cleaned_code)
+    except Exception:
+        feats = [0.0] * len(STATIC_FEATURE_NAMES)
+    return sanitize_static_features(feats)
+
+
+class StaticFeatureScaler:
+    """JSON-serializable StandardScaler for fixed-order 16 C++ static features."""
+
+    def __init__(
+        self,
+        mean: Sequence[float] | None = None,
+        scale: Sequence[float] | None = None,
+        feature_names: Sequence[str] = STATIC_FEATURE_NAMES,
+        clip_z: float = 10.0,
+    ) -> None:
+        self.feature_names = list(feature_names)
+        if self.feature_names != list(STATIC_FEATURE_NAMES):
+            raise ValueError(
+                f"Static feature order mismatch: expected {list(STATIC_FEATURE_NAMES)}, got {self.feature_names}"
+            )
+        self.clip_z = float(clip_z)
+        self.mean = np.asarray(mean if mean is not None else [0.0] * len(self.feature_names), dtype=np.float32)
+        self.scale = np.asarray(scale if scale is not None else [1.0] * len(self.feature_names), dtype=np.float32)
+        self.fitted = mean is not None and scale is not None
+
+    def fit(self, features_matrix: Sequence[Sequence[float]] | np.ndarray) -> "StaticFeatureScaler":
+        arr = np.asarray(
+            [sanitize_static_features(row) for row in features_matrix],
+            dtype=np.float64,
+        )
+        if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] != len(self.feature_names):
+            raise ValueError(
+                f"Expected shape (N, {len(self.feature_names)}) with N >= 1, got {arr.shape}"
+            )
+        mean = np.mean(arr, axis=0)
+        std = np.std(arr, axis=0)
+        std = np.where(std < 1e-6, 1.0, std)
+        self.mean = mean.astype(np.float32)
+        self.scale = std.astype(np.float32)
+        self.fitted = True
+        return self
+
+    def transform(self, features_matrix: Sequence[Sequence[float]] | np.ndarray) -> np.ndarray:
+        if not self.fitted:
+            raise RuntimeError("StaticFeatureScaler must be fitted before transform().")
+        arr = np.asarray(
+            [sanitize_static_features(row) for row in features_matrix],
+            dtype=np.float32,
+        )
+        if arr.size == 0:
+            return np.zeros((0, len(self.feature_names)), dtype=np.float32)
+        scaled = (arr - self.mean) / self.scale
+        scaled = np.nan_to_num(scaled, nan=0.0, posinf=self.clip_z, neginf=-self.clip_z)
+        return np.clip(scaled, -self.clip_z, self.clip_z).astype(np.float32)
+
+    def transform_one(self, features: Sequence[float] | np.ndarray | None) -> np.ndarray:
+        return self.transform([sanitize_static_features(features)])[0]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "scaler_type": "standard_scaler",
+            "version": 1,
+            "fitted": self.fitted,
+            "clip_z": self.clip_z,
+            "feature_names": self.feature_names,
+            "feature_metadata": list(STATIC_FEATURE_METADATA),
+            "mean": [float(x) for x in self.mean.tolist()],
+            "scale": [float(x) for x in self.scale.tolist()],
+        }
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> "StaticFeatureScaler":
+        feature_names = payload.get("feature_names")
+        if list(feature_names or []) != list(STATIC_FEATURE_NAMES):
+            raise ValueError(
+                f"Incompatible scaler feature_names: {feature_names} != {list(STATIC_FEATURE_NAMES)}"
+            )
+        scaler = cls(
+            mean=payload["mean"],
+            scale=payload["scale"],
+            feature_names=feature_names,
+            clip_z=float(payload.get("clip_z", 10.0)),
+        )
+        scaler.fitted = bool(payload.get("fitted", True))
+        return scaler
+
+    def save(self, path: Path) -> None:
+        path.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
+
+    @classmethod
+    def load(cls, path: Path) -> "StaticFeatureScaler":
+        return cls.from_dict(json.loads(path.read_text(encoding="utf-8")))

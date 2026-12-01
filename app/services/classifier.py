@@ -40,7 +40,10 @@ class CppStaticMetricsExtractor(BaseEstimator, TransformerMixin):
         return np.asarray(rows, dtype=np.float64)
 
 
-def build_classifier_pipeline(max_features: int = 60000) -> Pipeline:
+def build_classifier_pipeline(
+    max_features: int = 60000,
+    class_weight: str | None = None,
+) -> Pipeline:
     """Build combined token TF-IDF (1, 3) + scaled static C++ metrics classifier."""
     features = FeatureUnion(
         [
@@ -68,7 +71,7 @@ def build_classifier_pipeline(max_features: int = 60000) -> Pipeline:
     return Pipeline(
         [
             ("features", features),
-            ("classifier", LogisticRegression(max_iter=2000, C=2.0, class_weight="balanced")),
+            ("classifier", LogisticRegression(max_iter=2000, C=2.0, class_weight=class_weight)),
         ]
     )
 

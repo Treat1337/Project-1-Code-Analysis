@@ -28,3 +28,7 @@ backend/backups/
 *.db
 *.db-wal
 *.db-shm
+
+# Local documentation and reports
+/docs/
+/reports/

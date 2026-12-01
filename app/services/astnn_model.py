@@ -11,7 +11,15 @@ import tree_sitter_cpp
 from torch import Tensor, nn
 from tree_sitter import Language, Parser
 
-from app.services.code_preprocessing import clean_cpp_code
+from app.services.code_preprocessing import (
+    STATIC_FEATURE_NAMES,
+    StaticFeatureScaler,
+    clean_cpp_code,
+    safe_extract_static_features,
+)
+
+ASTNN_BASELINE_VERSION = "astnn-v1-baseline"
+ASTNN_STATIC_VERSION = "astnn-v2-static"
 
 
 ASTNN_HIDDEN_SIZE = 128
@@ -269,35 +277,81 @@ class ASTNNClassifier(nn.Module):
         class_count: int,
         pretrained_embeddings: Tensor | None = None,
         dropout: float = 0.3,
+        hidden_size: int = ASTNN_HIDDEN_SIZE,
+        embedding_size: int = ASTNN_EMBEDDING_SIZE,
+        static_feature_dim: int = 0,
+        mlp_hidden_size: int = 128,
     ) -> None:
         super().__init__()
+        self.hidden_size = int(hidden_size)
+        self.embedding_size = int(embedding_size)
+        self.static_feature_dim = int(static_feature_dim)
+        self.class_count = int(class_count)
+
         self.tree_encoder = ChildSumTreeLSTM(
-            vocabulary_size, ASTNN_EMBEDDING_SIZE, ASTNN_HIDDEN_SIZE
+            vocabulary_size, self.embedding_size, self.hidden_size
         )
         if pretrained_embeddings is not None:
             with torch.no_grad():
                 self.tree_encoder.embedding.weight.copy_(pretrained_embeddings)
         self.statement_encoder = nn.GRU(
-            ASTNN_HIDDEN_SIZE,
-            ASTNN_HIDDEN_SIZE // 2,
+            self.hidden_size,
+            self.hidden_size // 2,
             batch_first=True,
             bidirectional=True,
         )
-        self.attention = nn.Linear(ASTNN_HIDDEN_SIZE, 1)
+        self.attention = nn.Linear(self.hidden_size, 1)
         self.dropout = nn.Dropout(dropout)
-        self.classifier = nn.Linear(ASTNN_HIDDEN_SIZE, class_count)
+        if self.static_feature_dim > 0:
+            combined_dim = self.hidden_size + self.static_feature_dim
+            self.classifier: nn.Module = nn.Sequential(
+                nn.Linear(combined_dim, mlp_hidden_size),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(mlp_hidden_size, class_count),
+            )
+        else:
+            self.classifier = nn.Linear(self.hidden_size, class_count)
 
-    def forward(self, batch: list[list[AstTree]]) -> Tensor:
-        logits: list[Tensor] = []
+    def encode_ast_batch(self, batch: list[list[AstTree]]) -> Tensor:
+        """Encode a batch of statement-level AST forests into [batch_size, hidden_size]."""
+        ast_vecs: list[Tensor] = []
+        ref_param = self.tree_encoder.embedding.weight
         for sample in batch:
+            if not sample:
+                ast_vecs.append(ref_param.new_zeros(self.hidden_size))
+                continue
             statement_vectors = torch.stack(
                 [self.tree_encoder.encode_tree(tree)[0] for tree in sample]
             ).unsqueeze(0)
             encoded, _ = self.statement_encoder(statement_vectors)
             weights = torch.softmax(self.attention(encoded).squeeze(-1), dim=-1)
-            pooled = torch.sum(encoded * weights.unsqueeze(-1), dim=1)
-            logits.append(self.classifier(self.dropout(pooled.squeeze(0))))
-        return torch.stack(logits)
+            pooled = torch.sum(encoded * weights.unsqueeze(-1), dim=1).squeeze(0)
+            ast_vecs.append(pooled)
+        return torch.stack(ast_vecs)
+
+    def forward(
+        self,
+        batch: list[list[AstTree]],
+        static_features: Tensor | None = None,
+    ) -> Tensor:
+        ast_vecs = self.encode_ast_batch(batch)
+        if self.static_feature_dim > 0:
+            if static_features is None:
+                raise ValueError(
+                    "static_features tensor is required when static_feature_dim > 0"
+                )
+            static_vec = static_features.to(device=ast_vecs.device, dtype=ast_vecs.dtype)
+            if static_vec.ndim == 1:
+                static_vec = static_vec.unsqueeze(0)
+            if static_vec.shape != (ast_vecs.shape[0], self.static_feature_dim):
+                raise ValueError(
+                    f"Expected static_features shape {(ast_vecs.shape[0], self.static_feature_dim)}, "
+                    f"got {tuple(static_vec.shape)}"
+                )
+            combined = torch.cat([self.dropout(ast_vecs), static_vec], dim=-1)
+            return self.classifier(combined)
+        return self.classifier(self.dropout(ast_vecs))
 
 
 class TrainedASTNNModel:
@@ -307,12 +361,86 @@ class TrainedASTNNModel:
         self.device = device
         self.labels: list[str] = metadata["labels"]
         self.vocabulary: dict[str, int] = metadata["vocabulary"]
+        self.use_static_features = bool(metadata.get("use_static_features", False))
+        self.model_version = str(
+            metadata.get(
+                "model_version",
+                ASTNN_STATIC_VERSION if self.use_static_features else ASTNN_BASELINE_VERSION,
+            )
+        )
+        if self.model_version not in {ASTNN_BASELINE_VERSION, ASTNN_STATIC_VERSION}:
+            raise ValueError(
+                f"Incompatible ASTNN checkpoint version '{self.model_version}'. "
+                f"Supported: {ASTNN_BASELINE_VERSION}, {ASTNN_STATIC_VERSION}."
+            )
+        if self.model_version == ASTNN_STATIC_VERSION:
+            self.use_static_features = True
+
+        self.scaler: StaticFeatureScaler | None = None
+        static_dim = 0
+        if self.use_static_features:
+            expected_names = metadata.get("static_feature_names", list(STATIC_FEATURE_NAMES))
+            if list(expected_names) != list(STATIC_FEATURE_NAMES):
+                raise ValueError(
+                    f"Checkpoint static_feature_names mismatch: {expected_names} != {list(STATIC_FEATURE_NAMES)}"
+                )
+            scaler_name = str(metadata.get("scaler_file", "scaler.json"))
+            scaler_path = model_dir / scaler_name
+            if not scaler_path.is_file():
+                raise FileNotFoundError(
+                    f"ASTNN static-feature checkpoint requires scaler at {scaler_path}"
+                )
+            self.scaler = StaticFeatureScaler.load(scaler_path)
+            static_dim = len(STATIC_FEATURE_NAMES)
+
+        hidden_size = int(metadata.get("hidden_size", ASTNN_HIDDEN_SIZE))
+        embedding_size = int(metadata.get("embedding_size", ASTNN_EMBEDDING_SIZE))
+        mlp_hidden_size = int(metadata.get("mlp_hidden_size", 128))
         self.parser = create_cpp_parser()
-        self.model = ASTNNClassifier(len(self.vocabulary), len(self.labels))
-        state = torch.load(model_dir / "model.pt", map_location=device, weights_only=True)
-        self.model.load_state_dict(state)
+        self.model = ASTNNClassifier(
+            len(self.vocabulary),
+            len(self.labels),
+            hidden_size=hidden_size,
+            embedding_size=embedding_size,
+            static_feature_dim=static_dim,
+            mlp_hidden_size=mlp_hidden_size,
+        )
+        try:
+            state = torch.load(model_dir / "model.pt", map_location=device, weights_only=True)
+            self.model.load_state_dict(state, strict=True)
+        except RuntimeError as exc:
+            raise ValueError(
+                f"Failed to load ASTNN checkpoint (version={self.model_version}) from {model_dir}: {exc}"
+            ) from exc
         self.model.to(device)
         self.model.eval()
+
+    def predict_batch(self, codes: list[str]) -> list[dict[str, Any]]:
+        if not codes:
+            return []
+        with torch.no_grad():
+            trees_batch = [
+                encode_ast(code or "", self.vocabulary, self.parser, allow_empty=False)
+                for code in codes
+            ]
+            static_tensor: Tensor | None = None
+            if self.use_static_features and self.scaler is not None:
+                raw_feats = [safe_extract_static_features(code or "") for code in codes]
+                scaled = self.scaler.transform(raw_feats)
+                static_tensor = torch.tensor(scaled, dtype=torch.float32, device=self.device)
+            logits = self.model(trees_batch, static_features=static_tensor)
+            probabilities = torch.softmax(logits, dim=-1)
+            confidences, indices = torch.max(probabilities, dim=-1)
+        return [
+            {
+                "available": True,
+                "label": self.labels[int(idx)],
+                "confidence": round(float(conf), 4),
+                "model_version": self.model_version,
+                "note": "Experimental prediction only; never overrides the compiler or test runner verdict.",
+            }
+            for conf, idx in zip(confidences.tolist(), indices.tolist())
+        ]
 
     def predict(
         self,
@@ -322,14 +450,4 @@ class TrainedASTNNModel:
         _sample_input: str = "",
         _sample_output: str = "",
     ) -> dict[str, Any]:
-        with torch.no_grad():
-            trees = encode_ast(code, self.vocabulary, self.parser, allow_empty=False)
-            logits = self.model([trees])[0]
-            probabilities = torch.softmax(logits, dim=-1)
-            confidence, index = torch.max(probabilities, dim=-1)
-        return {
-            "available": True,
-            "label": self.labels[int(index)],
-            "confidence": round(float(confidence), 4),
-            "note": "Experimental prediction only; never overrides the compiler or test runner verdict.",
-        }
+        return self.predict_batch([code])[0]

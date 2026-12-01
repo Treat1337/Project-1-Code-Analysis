@@ -1,0 +1,158 @@
+{
+  "scaler_type": "standard_scaler",
+  "version": 1,
+  "fitted": true,
+  "clip_z": 10.0,
+  "feature_names": [
+    "lines_of_code",
+    "char_count",
+    "header_count",
+    "macro_count",
+    "cyclomatic_complexity",
+    "loop_count",
+    "max_loop_nesting_depth",
+    "max_brace_depth",
+    "max_alloc_size_log1p",
+    "total_alloc_size_log1p",
+    "alloc_count",
+    "recursion_present",
+    "pointer_mem_ops",
+    "fast_io_flag",
+    "long_long_flag",
+    "syntax_balance_diff"
+  ],
+  "feature_metadata": [
+    {
+      "name": "lines_of_code",
+      "dtype": "float32",
+      "range": "[0, inf)",
+      "description": "Count of non-empty lines after comment stripping."
+    },
+    {
+      "name": "char_count",
+      "dtype": "float32",
+      "range": "[0, inf)",
+      "description": "Total character length of cleaned C++ code."
+    },
+    {
+      "name": "header_count",
+      "dtype": "float32",
+      "range": "[0, inf)",
+      "description": "Number of #include directives in raw source."
+    },
+    {
+      "name": "macro_count",
+      "dtype": "float32",
+      "range": "[0, inf)",
+      "description": "Number of #define directives in raw source."
+    },
+    {
+      "name": "cyclomatic_complexity",
+      "dtype": "float32",
+      "range": "[0, inf)",
+      "description": "1 + count of branching tokens (if, for, while, case, catch, &&, ||, ?)."
+    },
+    {
+      "name": "loop_count",
+      "dtype": "float32",
+      "range": "[0, inf)",
+      "description": "Number of loop keywords (for, while, do)."
+    },
+    {
+      "name": "max_loop_nesting_depth",
+      "dtype": "float32",
+      "range": "[0, inf)",
+      "description": "Maximum nesting depth of loop blocks."
+    },
+    {
+      "name": "max_brace_depth",
+      "dtype": "float32",
+      "range": "[0, inf)",
+      "description": "Maximum curly brace nesting depth."
+    },
+    {
+      "name": "max_alloc_size_log1p",
+      "dtype": "float32",
+      "range": "[0, log1p(1e9)]",
+      "description": "log1p of largest static array or vector allocation size."
+    },
+    {
+      "name": "total_alloc_size_log1p",
+      "dtype": "float32",
+      "range": "[0, log1p(1e10)]",
+      "description": "log1p of sum of static array and vector allocation sizes."
+    },
+    {
+      "name": "alloc_count",
+      "dtype": "float32",
+      "range": "[0, inf)",
+      "description": "Count of static array and vector size declarations."
+    },
+    {
+      "name": "recursion_present",
+      "dtype": "float32",
+      "range": "{0.0, 1.0}",
+      "description": "Binary indicator whether a non-main function calls itself."
+    },
+    {
+      "name": "pointer_mem_ops",
+      "dtype": "float32",
+      "range": "[0, inf)",
+      "description": "Count of pointer dereference and dynamic memory operations (->, new, delete, malloc, free)."
+    },
+    {
+      "name": "fast_io_flag",
+      "dtype": "float32",
+      "range": "{0.0, 1.0}",
+      "description": "Binary indicator for sync_with_stdio, scanf, or printf."
+    },
+    {
+      "name": "long_long_flag",
+      "dtype": "float32",
+      "range": "{0.0, 1.0}",
+      "description": "Binary indicator for 64-bit integer usage (long long or int64_t)."
+    },
+    {
+      "name": "syntax_balance_diff",
+      "dtype": "float32",
+      "range": "[0, inf)",
+      "description": "Sum of unmatched (), {}, and [] bracket counts."
+    }
+  ],
+  "mean": [
+    71.57122802734375,
+    1795.015625,
+    4.478940010070801,
+    3.1656413078308105,
+    15.865593910217285,
+    5.8272600173950195,
+    1.78135347366333,
+    3.648367166519165,
+    2.761384963989258,
+    3.1238884925842285,
+    4.3592047691345215,
+    0.5272125005722046,
+    0.5693327188491821,
+    0.42593470215797424,
+    0.5494557619094849,
+    0.027922384440898895
+  ],
+  "scale": [
+    76.23692321777344,
+    2362.137451171875,
+    6.3397016525268555,
+    5.473855972290039,
+    17.155752182006836,
+    6.382875919342041,
+    1.0991941690444946,
+    1.5620524883270264,
+    4.026412487030029,
+    4.28035306930542,
+    12.82176685333252,
+    0.49925893545150757,
+    6.69227933883667,
+    0.4944838881492615,
+    0.49754810333251953,
+    0.25309497117996216
+  ]
+}

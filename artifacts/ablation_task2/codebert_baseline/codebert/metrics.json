@@ -1,0 +1,144 @@
+{
+  "model": "codebert",
+  "accuracy": 0.4256,
+  "macro_precision": 0.3763,
+  "macro_recall": 0.3923,
+  "macro_f1": 0.361,
+  "labels": [
+    "accepted",
+    "runtime_or_tle",
+    "wrong_answer"
+  ],
+  "confusion_matrix": [
+    [
+      117,
+      58,
+      83
+    ],
+    [
+      12,
+      11,
+      11
+    ],
+    [
+      54,
+      33,
+      58
+    ]
+  ],
+  "classification_report": {
+    "accepted": {
+      "precision": 0.639344262295082,
+      "recall": 0.45348837209302323,
+      "f1-score": 0.5306122448979592,
+      "support": 258.0
+    },
+    "runtime_or_tle": {
+      "precision": 0.10784313725490197,
+      "recall": 0.3235294117647059,
+      "f1-score": 0.16176470588235295,
+      "support": 34.0
+    },
+    "wrong_answer": {
+      "precision": 0.3815789473684211,
+      "recall": 0.4,
+      "f1-score": 0.39057239057239057,
+      "support": 145.0
+    },
+    "accuracy": 0.425629290617849,
+    "macro avg": {
+      "precision": 0.37625544897280166,
+      "recall": 0.39233926128590974,
+      "f1-score": 0.36098311378423426,
+      "support": 437.0
+    },
+    "weighted avg": {
+      "precision": 0.5124632350279609,
+      "recall": 0.425629290617849,
+      "f1-score": 0.45544841147979426,
+      "support": 437.0
+    }
+  },
+  "epoch_history": [
+    {
+      "epoch": 1,
+      "train_loss": 1.0906,
+      "val_loss": 1.1136,
+      "val_accuracy": 0.5844,
+      "val_macro_f1": 0.2459
+    },
+    {
+      "epoch": 2,
+      "train_loss": 1.0865,
+      "val_loss": 1.0704,
+      "val_accuracy": 0.4333,
+      "val_macro_f1": 0.3494
+    },
+    {
+      "epoch": 3,
+      "train_loss": 1.0342,
+      "val_loss": 1.1317,
+      "val_accuracy": 0.4489,
+      "val_macro_f1": 0.3911
+    }
+  ],
+  "label_config": "config_b",
+  "eval_mode": "unseen_problem",
+  "balance_strategy": "class_weight",
+  "split": "problem-disjoint",
+  "split_summary": {
+    "split_name": "problem-disjoint",
+    "counts": {
+      "train": 2113,
+      "val": 450,
+      "test": 437,
+      "total": 3000
+    },
+    "label_distribution": {
+      "train": {
+        "accepted": 1219,
+        "runtime_or_tle": 229,
+        "wrong_answer": 665
+      },
+      "val": {
+        "accepted": 263,
+        "runtime_or_tle": 52,
+        "wrong_answer": 135
+      },
+      "test": {
+        "accepted": 258,
+        "runtime_or_tle": 34,
+        "wrong_answer": 145
+      }
+    },
+    "problem_stats": {
+      "train_unique_problems": 1484,
+      "val_unique_problems": 318,
+      "test_unique_problems": 319,
+      "train_val_problem_overlap": 0,
+      "train_test_problem_overlap": 0,
+      "val_test_problem_overlap": 0
+    },
+    "hash_overlap": {
+      "train_val": 0,
+      "train_test": 0,
+      "val_test": 0
+    }
+  },
+  "distribution_before_sampling": {
+    "accepted": 1219,
+    "runtime_or_tle": 229,
+    "wrong_answer": 665
+  },
+  "distribution_after_sampling": {
+    "accepted": 1219,
+    "runtime_or_tle": 229,
+    "wrong_answer": 665
+  },
+  "model_version": "codebert-v1-baseline",
+  "use_static_features": false,
+  "pooling": "cls_hf_head",
+  "training_time_sec": 380.46,
+  "inference_time_sec": 25.6525,
+  "peak_cuda_memory_mb": 2947.24
+}

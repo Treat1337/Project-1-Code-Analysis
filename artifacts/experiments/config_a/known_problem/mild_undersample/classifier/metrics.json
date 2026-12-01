@@ -1,0 +1,104 @@
+{
+  "model": "tfidf_static_logistic_regression",
+  "dataset": "c:\\Users\\ADMIN\\OneDrive\\M\u00e1y t\u00ednh\\tailieu\\2026.1\\Project 1\\project\\Code_Analysis\\Dataset\\processed\\codenet_cpp_master.csv",
+  "label_config": "config_a",
+  "eval_mode": "known_problem",
+  "balance_strategy": "mild_undersample",
+  "sample_count": 11437,
+  "train_count": 8004,
+  "raw_train_count": 8004,
+  "val_count": 1717,
+  "test_count": 1716,
+  "split": "known-problem",
+  "split_summary": {
+    "split_name": "known-problem",
+    "counts": {
+      "train": 8004,
+      "val": 1717,
+      "test": 1716,
+      "total": 11437
+    },
+    "label_distribution": {
+      "train": {
+        "accepted": 4599,
+        "defective": 3405
+      },
+      "val": {
+        "accepted": 999,
+        "defective": 718
+      },
+      "test": {
+        "accepted": 1001,
+        "defective": 715
+      }
+    },
+    "problem_stats": {
+      "train_unique_problems": 3486,
+      "val_unique_problems": 1405,
+      "test_unique_problems": 1404,
+      "train_val_problem_overlap": 1241,
+      "train_test_problem_overlap": 1241,
+      "val_test_problem_overlap": 499
+    },
+    "hash_overlap": {
+      "train_val": 0,
+      "train_test": 0,
+      "val_test": 0
+    }
+  },
+  "distribution_before_sampling": {
+    "accepted": 4599,
+    "defective": 3405
+  },
+  "distribution_after_sampling": {
+    "accepted": 4599,
+    "defective": 3405
+  },
+  "labels": [
+    "accepted",
+    "defective"
+  ],
+  "val_accuracy": 0.629,
+  "val_macro_f1": 0.6082,
+  "accuracy": 0.6136,
+  "macro_precision": 0.5962,
+  "macro_recall": 0.5865,
+  "macro_f1": 0.5855,
+  "confusion_matrix": [
+    [
+      750,
+      251
+    ],
+    [
+      412,
+      303
+    ]
+  ],
+  "classification_report": {
+    "accepted": {
+      "precision": 0.6454388984509466,
+      "recall": 0.7492507492507493,
+      "f1-score": 0.6934812760055479,
+      "support": 1001.0
+    },
+    "defective": {
+      "precision": 0.5469314079422383,
+      "recall": 0.42377622377622376,
+      "f1-score": 0.47754137115839246,
+      "support": 715.0
+    },
+    "accuracy": 0.6136363636363636,
+    "macro avg": {
+      "precision": 0.5961851531965925,
+      "recall": 0.5865134865134866,
+      "f1-score": 0.5855113235819702,
+      "support": 1716.0
+    },
+    "weighted avg": {
+      "precision": 0.6043941107389847,
+      "recall": 0.6136363636363636,
+      "f1-score": 0.6035063156525664,
+      "support": 1716.0
+    }
+  }
+}
