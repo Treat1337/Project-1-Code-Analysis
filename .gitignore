@@ -36,14 +36,18 @@ Dataset/*
 !Dataset/Project_CodeNet/
 Dataset/Project_CodeNet/*
 !Dataset/Project_CodeNet/README.md
-artifacts/code-models/astnn/
-artifacts/code-models/classifier/
-artifacts/code-models/codebert/
+
 Dataset/codenet_verdicts_50pct.csv
 Dataset\codenet_verdicts_smoke.csv
 Dataset\codenet_verdicts.csv
 Dataset\knowledge.json
 artifacts/*
+Dataset/Project_CodeNet/problem_descriptions/
+
+artifacts/code-models/astnn/
+artifacts/code-models/classifier/
+artifacts/code-models/codebert/
+
 # Temporary directories
 temp/
 *.tmp
