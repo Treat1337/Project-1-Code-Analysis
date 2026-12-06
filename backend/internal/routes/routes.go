@@ -6,6 +6,7 @@ import (
 	"code-analysis-backend/internal/config"
 	"code-analysis-backend/internal/handlers"
 	"code-analysis-backend/internal/middleware"
+	"code-analysis-backend/internal/repositories"
 	"code-analysis-backend/internal/services"
 )
 
@@ -17,6 +18,7 @@ type Dependencies struct {
 	HealthHandler     *handlers.HealthHandler
 	CodeHandler       *handlers.CodeHandler
 	SubmissionHandler *handlers.SubmissionHandler
+	UserRepository    *repositories.UserRepository
 }
 
 // NewRouter registers all routes and applies global/per-route middleware.
@@ -43,10 +45,15 @@ func NewRouter(deps Dependencies) http.Handler {
 	}
 	if deps.SubmissionHandler != nil {
 		mux.Handle("GET /api/submissions/stats", requireAuth(http.HandlerFunc(deps.SubmissionHandler.Stats)))
+		mux.Handle("GET /api/submissions/labeled-error-stats", requireAuth(http.HandlerFunc(deps.SubmissionHandler.LabeledErrorStats)))
 		mux.Handle("GET /api/submissions/problem-statuses", requireAuth(http.HandlerFunc(deps.SubmissionHandler.ProblemStatuses)))
 		mux.Handle("GET /api/submissions", requireAuth(http.HandlerFunc(deps.SubmissionHandler.List)))
 		mux.Handle("GET /api/submissions/{id}", requireAuth(http.HandlerFunc(deps.SubmissionHandler.GetByID)))
 		mux.Handle("DELETE /api/submissions/{id}", requireAuth(csrfProtect(http.HandlerFunc(deps.SubmissionHandler.DeleteByID))))
+		mux.Handle("GET /api/submissions/{id}/annotations", requireAuth(http.HandlerFunc(deps.SubmissionHandler.GetErrorAnnotations)))
+		mux.Handle("POST /api/submissions/{id}/ai-analysis", requireAuth(csrfProtect(http.HandlerFunc(deps.SubmissionHandler.AnalyzeSubmission))))
+		mux.Handle("GET /api/account/error-label-settings", requireAuth(http.HandlerFunc(deps.SubmissionHandler.GetErrorLabelSettings)))
+		mux.Handle("PUT /api/account/error-label-settings", requireAuth(csrfProtect(http.HandlerFunc(deps.SubmissionHandler.UpdateErrorLabelSettings))))
 	}
 
 	// Global middleware chain: Logging -> CORS -> Router

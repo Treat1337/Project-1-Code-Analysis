@@ -19,6 +19,7 @@ func TestHTTPCompilerClientCompileStatusUsesStructuredVerdict(t *testing.T) {
 		{verdict: "compile_error", compileStatus: "compile_error"},
 		{verdict: "Compilation-Error", compileStatus: "compile_error"},
 		{verdict: "Accepted", compileStatus: "success"},
+		{verdict: "Presentation Error", compileStatus: "success"},
 		{verdict: "Wrong Answer", compileStatus: "success"},
 		{verdict: "Runtime Error", compileStatus: "success"},
 		{verdict: "Unknown", compileStatus: "success"},
@@ -38,6 +39,9 @@ func TestHTTPCompilerClientCompileStatusUsesStructuredVerdict(t *testing.T) {
 			}
 			if result.CompileStatus != tt.compileStatus {
 				t.Fatalf("CompileStatus = %q, want %q", result.CompileStatus, tt.compileStatus)
+			}
+			if result.Verdict != tt.verdict {
+				t.Fatalf("Verdict = %q, want %q", result.Verdict, tt.verdict)
 			}
 		})
 	}

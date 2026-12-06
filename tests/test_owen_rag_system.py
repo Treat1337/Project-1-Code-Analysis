@@ -8,7 +8,9 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import shutil
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 import zipfile
@@ -28,6 +30,7 @@ from app.services.label_rag import (
     extract_text_from_upload,
     list_documents,
     retrieve_for_label,
+    retrieve_for_labels,
 )
 from app.services.label_verifier import (
     export_verified_dataset,
@@ -38,6 +41,7 @@ from app.services.owen_annotator import (
     annotate_submission,
     run_batch_annotation,
     validate_owen_output,
+    normalize_primary_label,
 )
 from app.services.owen_rag_pipeline import (
     analyze_accepted_optimization,
@@ -247,6 +251,27 @@ class OwenRagSystemTests(unittest.TestCase):
             self.assertEqual(ftype, "docx")
             self.assertIn("Hello DOCX RAG", txt)
 
+    def test_rag_retrieves_each_label_only_once(self) -> None:
+        hit = {
+            "document_id": "doc_syntax",
+            "chunk_id": "doc_syntax_c000",
+            "filename": "syntax.md",
+            "content": "Syntax guidance",
+            "score": 0.9,
+        }
+        with patch("app.services.label_rag.retrieve_for_label", return_value=[hit]) as retrieve:
+            results = retrieve_for_labels(
+                label_ids=["SYNTAX_ERROR", "SYNTAX_ERROR", "COMPILE_LINK_OR_TYPE_ERROR"],
+                query="compiler error",
+            )
+
+        self.assertEqual(retrieve.call_count, 2)
+        self.assertEqual(
+            list(results),
+            ["SYNTAX_ERROR", "COMPILE_LINK_OR_TYPE_ERROR"],
+        )
+        self.assertEqual(results["SYNTAX_ERROR"], [hit])
+
     def test_owen_rag_pipeline_and_admin_rbac_api(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "test.db"
@@ -314,6 +339,241 @@ class OwenRagSystemTests(unittest.TestCase):
                 self.assertEqual(health_data["pipeline_version"], "owen-rag-v1")
                 self.assertNotIn("classifier", health_data)
                 self.assertNotIn("models", health_data)
+
+    def test_compiler_undeclared_identifier_overrides_ignored_llm_result(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "test.db"
+            ensure_schema(db)
+            code = "#include <iostream>\nint main() {\n  std::cout << c++;\n  return 0;\n}"
+            diagnostic = "main.cpp:3:16: error: ‘c’ was not declared in this scope"
+
+            def fake_llm(prompt: str) -> tuple[str, str]:
+                self.assertIn(diagnostic, prompt)
+                self.assertIn("3:   std::cout << c++;", prompt)
+                return (
+                    json.dumps({
+                        "submission_id": "live_analysis",
+                        "classification_status": "no_error",
+                        "labels": [{
+                            "label_id": "QUALITY_NO_ERROR",
+                            "confidence": 0.9,
+                            "severity": "low",
+                            "evidence": "No obvious issue found.",
+                            "suspected_lines": [],
+                            "explanation": "No error detected.",
+                        }],
+                        "insufficient_evidence": False,
+                        "needs_review": False,
+                    }),
+                    "test-model",
+                )
+
+            report = run_owen_rag_analysis(
+                code=code,
+                original_verdict="Compilation Error",
+                compiler_diagnostics=diagnostic,
+                llm_caller=fake_llm,
+                db_path=db,
+            )
+
+        compile_labels = [
+            label for label in report["labels"]
+            if label["label_id"] == "COMPILE_LINK_OR_TYPE_ERROR"
+        ]
+        self.assertEqual(len(compile_labels), 1)
+        self.assertEqual(compile_labels[0]["suspected_lines"], [3])
+        self.assertIn("‘c’ was not declared", compile_labels[0]["evidence"])
+        self.assertEqual(compile_labels[0]["evidence_source"], "compiler_diagnostic")
+        self.assertEqual(report["analysis_status"], "classified")
+        self.assertEqual(report["error_annotations"], [])
+        self.assertIn("chưa được khai báo", report["overall_assessment"])
+
+    def test_compiler_and_owen_duplicate_label_are_merged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "test.db"
+            ensure_schema(db)
+            code = "#include <iostream>\nint main() {\n  std::cout << ans;\n  return 0;\n}"
+            diagnostic = "main.cpp:3:16: error: ‘ans’ was not declared in this scope"
+
+            def fake_llm(_prompt: str) -> tuple[str, str]:
+                return (
+                    json.dumps({
+                        "submission_id": "live_analysis",
+                        "classification_status": "classified",
+                        "labels": [{
+                            "label_id": "COMPILE_LINK_OR_TYPE_ERROR",
+                            "confidence": 0.9,
+                            "severity": "high",
+                            "evidence": "ans is used on line 3 without a declaration.",
+                            "suspected_lines": [3],
+                            "explanation": "Declare ans before using it.",
+                            "suggested_fix": "Add `int ans = 0;` before the output statement.",
+                        }],
+                        "insufficient_evidence": False,
+                        "needs_review": False,
+                    }),
+                    "test-model",
+                )
+
+            report = run_owen_rag_analysis(
+                code=code,
+                original_verdict="Compilation Error",
+                compiler_diagnostics=diagnostic,
+                llm_caller=fake_llm,
+                db_path=db,
+            )
+
+        duplicates = [
+            label for label in report["labels"]
+            if label["label_id"] == "COMPILE_LINK_OR_TYPE_ERROR"
+        ]
+        self.assertEqual(len(duplicates), 1)
+        merged = duplicates[0]
+        self.assertEqual(merged["certainty_level"], "confirmed_by_compiler")
+        self.assertEqual(merged["evidence_source"], "compiler_diagnostic")
+        self.assertIn("was not declared in this scope", merged["evidence"])
+        self.assertEqual(merged["explanation"], "Declare ans before using it.")
+        self.assertEqual(merged["suggested_fix"], "Add `int ans = 0;` before the output statement.")
+        self.assertIsInstance(merged["rag_references"], list)
+
+    def test_real_cpp_compilation_errors_are_not_unknown(self) -> None:
+        compiler = shutil.which("g++")
+        if not compiler:
+            self.skipTest("g++ is not installed")
+
+        examples = (
+            (
+                "missing_semicolon",
+                "#include <iostream>\nint main() {\n  std::cout << 1\n  return 0;\n}\n",
+                "SYNTAX_ERROR",
+            ),
+            ("missing_brace", "int main() {\n  return 0;\n", "SYNTAX_ERROR"),
+            ("invalid_declaration", "int main() {\n  int = 1;\n  return 0;\n}\n", "SYNTAX_ERROR"),
+            ("undeclared_identifier", "int main() {\n  return missing_value;\n}\n", "COMPILE_LINK_OR_TYPE_ERROR"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "test.db"
+            ensure_schema(db)
+            for name, code, expected_taxonomy_label in examples:
+                with self.subTest(name=name):
+                    source_path = Path(tmp) / f"{name}.cpp"
+                    source_path.write_text(code, encoding="utf-8")
+                    result = subprocess.run(
+                        [compiler, "-std=c++17", "-fsyntax-only", str(source_path)],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                        check=False,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertTrue(result.stderr.strip(), result.stdout)
+
+                    def fake_llm(prompt: str) -> tuple[str, str]:
+                        self.assertIn(result.stderr.strip()[:80], prompt)
+                        return (
+                            json.dumps({
+                                "submission_id": "live_analysis",
+                                "classification_status": "unknown",
+                                "labels": [{
+                                    "label_id": "UNKNOWN_OR_INSUFFICIENT_INFO",
+                                    "confidence": 0.3,
+                                    "severity": "low",
+                                    "evidence": "The original LLM could not classify the issue.",
+                                    "suspected_lines": [],
+                                    "explanation": "Insufficient evidence.",
+                                }],
+                                "insufficient_evidence": True,
+                                "needs_review": True,
+                            }),
+                            "test-model",
+                        )
+
+                    report = run_owen_rag_analysis(
+                        code=code,
+                        original_verdict="Compilation Error",
+                        compiler_diagnostics=result.stderr,
+                        llm_caller=fake_llm,
+                        db_path=db,
+                    )
+                    self.assertEqual(report["analysis_status"], "classified")
+                    self.assertEqual(report["primary_label"], "compile_error")
+                    self.assertFalse(report["insufficient_evidence"])
+                    self.assertFalse(report["needs_review"])
+                    self.assertEqual(len(report["labels"]), 1)
+                    self.assertEqual(report["labels"][0]["label_id"], expected_taxonomy_label)
+                    self.assertEqual(report["labels"][0]["evidence_source"], "compiler_diagnostic")
+                    self.assertEqual(len(report["certainty_breakdown"]["confirmed_errors"]), 1)
+                    self.assertEqual(report["certainty_breakdown"]["insufficient_evidence"], [])
+                    self.assertEqual(report["error_annotations"], [])
+
+    def test_real_cpp_wrong_runtime_and_timeout_cases_have_stable_labels(self) -> None:
+        compiler = shutil.which("g++")
+        if not compiler:
+            self.skipTest("g++ is not installed")
+
+        cases = (
+            ("wrong_answer", "#include <iostream>\nint main() { std::cout << 2; }\n", "3\n", "2"),
+            ("runtime_error", "int main() { return 1; }\n", "", ""),
+            ("time_limit_exceeded", "int main() { while (1) {} }\n", "", ""),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, code, expected, _ in cases:
+                with self.subTest(case=name):
+                    source_path = Path(tmp) / f"{name}.cpp"
+                    binary_path = Path(tmp) / f"{name}.exe"
+                    source_path.write_text(code, encoding="utf-8")
+                    built = subprocess.run(
+                        [compiler, "-std=c++17", str(source_path), "-o", str(binary_path)],
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                        check=False,
+                    )
+                    self.assertEqual(built.returncode, 0, built.stderr)
+                    if name == "time_limit_exceeded":
+                        with self.assertRaises(subprocess.TimeoutExpired):
+                            subprocess.run(
+                                [str(binary_path)],
+                                capture_output=True,
+                                text=True,
+                                timeout=0.2,
+                                check=False,
+                            )
+                        verdict = "Time Limit Exceeded"
+                        actual = ""
+                    else:
+                        executed = subprocess.run(
+                            [str(binary_path)],
+                            capture_output=True,
+                            text=True,
+                            timeout=5,
+                            check=False,
+                        )
+                        if name == "wrong_answer":
+                            self.assertEqual(executed.returncode, 0)
+                            actual = executed.stdout
+                            self.assertNotEqual(actual, expected)
+                            verdict = "Wrong Answer"
+                        else:
+                            self.assertNotEqual(executed.returncode, 0)
+                            actual = executed.stdout
+                            verdict = "Runtime Error"
+
+                    self.assertEqual(
+                        normalize_primary_label(verdict, original_verdict=verdict),
+                        name,
+                    )
+                    if name == "wrong_answer":
+                        self.assertEqual(
+                            normalize_primary_label(
+                                "IO_OUTPUT_ERROR",
+                                original_verdict=verdict,
+                                stdout=actual,
+                                expected_stdout=expected,
+                                output_diff="actual output differs from expected output",
+                            ),
+                            "wrong_answer",
+                        )
 
     def test_evaluation_metrics_calculation(self) -> None:
         ann = evaluate_owen_annotations([

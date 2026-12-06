@@ -12,6 +12,7 @@ Flow:
 """
 from __future__ import annotations
 
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,319 @@ from app.services.owen_annotator import (
     check_owen_quota,
 )
 from app.services.taxonomy import get_label, seed_default_taxonomy
+
+
+SEVEN_ERROR_LABELS = {
+    "accepted",
+    "wrong_answer",
+    "presentation_error",
+    "runtime_error",
+    "time_limit_exceeded",
+    "memory_limit_exceeded",
+    "output_limit_exceeded",
+}
+
+_UNDECLARED_IDENTIFIER_PATTERNS = (
+    re.compile(
+        r"""(?:['"`‘“](?P<gcc>[A-Za-z_]\w*)['"`’”]\s+was not declared in this scope|use of undeclared identifier\s+['"`‘“](?P<clang>[A-Za-z_]\w*)['"`’”]|['"`‘“](?P<msvc>[A-Za-z_]\w*)['"`’”]\s*:\s*undeclared identifier)""",
+        re.IGNORECASE,
+    ),
+)
+_DIAGNOSTIC_LINE_PATTERNS = (
+    re.compile(r"(?m)^.*?:(\d+):\d+:\s*(?:fatal )?error:"),
+    re.compile(r"(?m)^.*?\((\d+),\d+\):\s*(?:fatal )?error\b"),
+)
+_COMPILER_ERROR_PATTERNS = (
+    re.compile(r"\b(?:fatal\s+)?error\s*:", re.IGNORECASE),
+    re.compile(r"\berror\s+[A-Z]+\d+\s*:", re.IGNORECASE),
+)
+_SYNTAX_DIAGNOSTIC_PATTERNS = (
+    re.compile(r"\bsyntax error\b", re.IGNORECASE),
+    re.compile(r"\bexpected\b.{0,100}(?:['`‘“]?[;{}()]|primary-expression|unqualified-id|declaration|identifier|expression)", re.IGNORECASE),
+    re.compile(r"\bmissing terminating\b|\bstray\b|\binvalid declarator\b|\binvalid syntax\b", re.IGNORECASE),
+)
+
+
+def _undeclared_identifier(text: str) -> str:
+    for pattern in _UNDECLARED_IDENTIFIER_PATTERNS:
+        match = pattern.search(text)
+        if match:
+            return next((value for value in match.groupdict().values() if value), "").lower()
+    return ""
+
+
+def _merge_report_label(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    existing_is_compiler = existing.get("evidence_source") == "compiler_diagnostic"
+    incoming_is_compiler = incoming.get("evidence_source") == "compiler_diagnostic"
+    merged = {**existing, **incoming}
+    merged["evidence"] = (
+        incoming.get("evidence") if incoming_is_compiler else existing.get("evidence")
+    ) or incoming.get("evidence", "")
+    merged["explanation"] = existing.get("explanation") or incoming.get("explanation", "")
+    merged["suggested_fix"] = existing.get("suggested_fix") or incoming.get("suggested_fix", "")
+    merged["suspected_lines"] = sorted(
+        set(existing.get("suspected_lines") or []) | set(incoming.get("suspected_lines") or [])
+    )
+    merged["rag_references"] = list({
+        ref.get("filename", str(ref)): ref
+        for ref in (existing.get("rag_references") or []) + (incoming.get("rag_references") or [])
+    }.values())
+    if existing_is_compiler or incoming_is_compiler:
+        merged["evidence_source"] = "compiler_diagnostic"
+        merged["certainty_level"] = "confirmed_by_compiler"
+        merged["confidence"] = 1.0
+    return merged
+
+
+def _deduplicate_report_labels(labels: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge repeated reports for the same taxonomy label and source location."""
+    deduplicated: list[dict[str, Any]] = []
+    for label in labels:
+        label_id = label.get("label_id")
+        lines = set(label.get("suspected_lines") or [])
+        identifier = _undeclared_identifier(
+            " ".join(str(label.get(field) or "") for field in ("evidence", "explanation"))
+        )
+        duplicate_index = None
+        for index, current in enumerate(deduplicated):
+            if current.get("label_id") != label_id:
+                continue
+            current_lines = set(current.get("suspected_lines") or [])
+            if lines and current_lines and not lines.intersection(current_lines):
+                continue
+            current_identifier = _undeclared_identifier(
+                " ".join(str(current.get(field) or "") for field in ("evidence", "explanation"))
+            )
+            if identifier and current_identifier and identifier != current_identifier:
+                continue
+            if not (lines or current_lines or (identifier and current_identifier)):
+                continue
+            duplicate_index = index
+            break
+        if duplicate_index is None:
+            deduplicated.append(label)
+        else:
+            deduplicated[duplicate_index] = _merge_report_label(
+                deduplicated[duplicate_index],
+                label,
+            )
+    return deduplicated
+
+
+def _apply_compiler_failure_diagnostic(
+    annotation: dict[str, Any],
+    *,
+    source_code: str,
+    compiler_diagnostics: str,
+    original_verdict: str,
+    output_language: str,
+) -> dict[str, Any]:
+    """Make compiler failures explicit and prevent them from falling into unknown."""
+    diagnostics = compiler_diagnostics.strip()
+    if not diagnostics:
+        return annotation
+
+    compiler_error_lines = [
+        line.strip()
+        for line in diagnostics.splitlines()
+        if any(pattern.search(line) for pattern in _COMPILER_ERROR_PATTERNS)
+    ]
+    is_compile_failure = (
+        normalize_submission_verdict(original_verdict) == "compile_error"
+        or bool(compiler_error_lines)
+    )
+    if not is_compile_failure:
+        return annotation
+
+    evidence = "\n".join(compiler_error_lines[:3]) or diagnostics[:1200]
+    identifier = _undeclared_identifier(diagnostics)
+    diagnostic_text = diagnostics.lower()
+    is_syntax_error = any(
+        pattern.search(diagnostic_text) for pattern in _SYNTAX_DIAGNOSTIC_PATTERNS
+    )
+    label_id = "SYNTAX_ERROR" if is_syntax_error else "COMPILE_LINK_OR_TYPE_ERROR"
+
+    normalized_code = source_code.replace("\r\n", "\n").replace("\r", "\n")
+    source_lines = normalized_code.splitlines()
+    line_number = None
+    for pattern in _DIAGNOSTIC_LINE_PATTERNS:
+        match = pattern.search(evidence)
+        if match:
+            candidate = int(match.group(1))
+            if 1 <= candidate <= len(source_lines):
+                line_number = candidate
+            break
+
+    is_english = (output_language or "").strip().lower() == "en"
+    if identifier:
+        explanation = (
+            f"The compiler reports that `{identifier}` is used but has not been declared in this scope."
+            if is_english
+            else f"Trình biên dịch báo `{identifier}` được sử dụng nhưng chưa được khai báo trong phạm vi này."
+        )
+        fix = (
+            f"Declare `{identifier}` before this use, or correct the identifier name."
+            if is_english
+            else f"Khai báo `{identifier}` trước khi dùng hoặc sửa lại tên định danh."
+        )
+    else:
+        explanation = (
+            "The compiler rejected the source code. Review the diagnostic and the reported source location."
+            if is_english
+            else "Trình biên dịch từ chối mã nguồn. Hãy kiểm tra thông báo lỗi và vị trí dòng được nêu."
+        )
+        fix = (
+            "Correct the compiler error shown in the diagnostic."
+            if is_english
+            else "Sửa lỗi biên dịch được nêu trong thông báo."
+        )
+    existing_compiler_label = next(
+        (
+            item for item in annotation.get("labels", [])
+            if item.get("label_id") == label_id
+        ),
+        {},
+    )
+    compiler_label = {
+        "label_id": label_id,
+        "confidence": 1.0,
+        "severity": "high",
+        "evidence": evidence,
+        "suspected_lines": [line_number] if line_number is not None else [],
+        "explanation": existing_compiler_label.get("explanation") or explanation,
+        "suggested_fix": existing_compiler_label.get("suggested_fix") or fix,
+        "evidence_source": "compiler_diagnostic",
+    }
+    primary_explanation = (
+        f"The compiler rejected the source code: {evidence}"
+        if is_english
+        else f"Trình biên dịch từ chối mã nguồn: {evidence}"
+    )
+    return {
+        **annotation,
+        "classification_status": "classified",
+        "primary_label": "compile_error",
+        "primary_label_evidence": primary_explanation,
+        "insufficient_evidence": False,
+        "needs_review": False,
+        "labels": [compiler_label],
+    }
+
+
+def normalize_submission_verdict(verdict: str) -> str:
+    normalized = (verdict or "").strip().lower().replace("-", "_").replace(" ", "_")
+    aliases = {
+        "compile": "compile_error",
+        "compile_error": "compile_error",
+        "compilation_error": "compile_error",
+        "accepted": "accepted",
+        "passed": "accepted",
+        "wrong_answer": "wrong_answer",
+        "wa": "wrong_answer",
+        "runtime_error": "runtime_error",
+        "runtime": "runtime_error",
+        "rte": "runtime_error",
+        "time_limit_exceeded": "time_limit_exceeded",
+        "time_limit": "time_limit_exceeded",
+        "tle": "time_limit_exceeded",
+        "memory_limit_exceeded": "memory_limit_exceeded",
+        "memory_limit": "memory_limit_exceeded",
+        "mle": "memory_limit_exceeded",
+        "output_limit_exceeded": "output_limit_exceeded",
+        "presentation_error": "presentation_error",
+        "pe": "presentation_error",
+    }
+    return aliases.get(normalized, "")
+
+
+def build_error_annotations(
+    *,
+    report_labels: list[dict[str, Any]],
+    source_code: str,
+    verdict: str,
+    compiler_diagnostics: str = "",
+) -> list[dict[str, Any]]:
+    normalized_verdict = normalize_submission_verdict(verdict)
+    if normalized_verdict in {"", "accepted", "compile_error"}:
+        return []
+
+    label_by_verdict = {
+        "wrong_answer": "wrong_answer",
+        "runtime_error": "runtime_error",
+        "time_limit_exceeded": "time_limit_exceeded",
+        "memory_limit_exceeded": "memory_limit_exceeded",
+        "output_limit_exceeded": "output_limit_exceeded",
+    }
+    verdict_label = label_by_verdict.get(normalized_verdict)
+    if normalized_verdict == "presentation_error":
+        verdict_label = "presentation_error"
+    if not verdict_label:
+        return []
+
+    total_lines = max(1, len(source_code.replace("\r\n", "\n").splitlines()))
+    annotations: list[dict[str, Any]] = []
+    seen_labels: set[str] = set()
+
+    for item in report_labels:
+        label_id = str(item.get("label_id") or "")
+        if label_id in {"UNKNOWN_OR_INSUFFICIENT_INFO", "QUALITY_NO_ERROR"}:
+            continue
+
+        mapped_label = verdict_label
+        evidence_text = f"{item.get('evidence', '')} {item.get('explanation', '')}".lower()
+        if normalized_verdict == "wrong_answer" and label_id == "IO_OUTPUT_ERROR":
+            presentation_terms = (
+                "format", "newline", "whitespace", "spaces", "spacing",
+                "precision", "setprecision", "trailing", "indent",
+                "định dạng", "khoảng trắng", "xuống dòng", "precision",
+            )
+            if any(term in evidence_text for term in presentation_terms):
+                mapped_label = "presentation_error"
+
+        if mapped_label in seen_labels:
+            continue
+        seen_labels.add(mapped_label)
+
+        suspected = item.get("suspected_lines") or []
+        valid_lines = [
+            int(line) for line in suspected
+            if isinstance(line, int) and 1 <= line <= total_lines
+        ]
+        line_start = min(valid_lines) if valid_lines else None
+        line_end = max(valid_lines) if valid_lines else None
+
+        evidence_source = "llm_explanation"
+        if normalized_verdict in {"runtime_error", "time_limit_exceeded", "memory_limit_exceeded", "output_limit_exceeded"}:
+            evidence_source = "runtime_test"
+        if line_start is not None:
+            evidence_source = "llm_explanation"
+
+        reason = str(item.get("explanation") or item.get("evidence") or "").strip()
+        if len(reason) > 500:
+            reason = reason[:497].rstrip() + "..."
+        if not reason:
+            continue
+
+        confidence = item.get("confidence")
+        if evidence_source == "llm_explanation":
+            confidence_note = "Nhận định suy luận từ LLM; vị trí cần kiểm tra khi có dòng cụ thể."
+            if line_start is None:
+                confidence_note = "Nhận định suy luận từ LLM; chưa xác định được dòng cụ thể."
+        else:
+            confidence_note = "Kết luận dựa trên kết quả thực thi/test case đã xác nhận."
+
+        annotations.append({
+            "label_id": mapped_label,
+            "line_start": line_start,
+            "line_end": line_end,
+            "evidence_source": evidence_source,
+            "confidence_note": confidence_note,
+            "reason": reason,
+        })
+
+    if not annotations:
+        return []
+    return annotations
 
 
 def preprocess_code(source_code: str) -> dict[str, Any]:
@@ -49,6 +363,8 @@ def _categorize_certainty(
     as verified ground truth.
     """
     lbl_id = label_item.get("label_id", "")
+    if label_item.get("evidence_source") == "compiler_diagnostic":
+        return "confirmed_by_compiler"
     conf = float(label_item.get("confidence", 0.0))
     has_lines = bool(label_item.get("suspected_lines"))
 
@@ -70,6 +386,11 @@ def run_owen_rag_analysis(
     submission_id: str = "live_analysis",
     original_verdict: str = "",
     compiler_diagnostics: str = "",
+    stdout: str = "",
+    expected_stdout: str = "",
+    output_diff: str = "",
+    exit_code: int | None = None,
+    model_predictions: dict[str, Any] | None = None,
     problem_description: str = "",
     llm_caller: Any = None,
     db_path: Path | None = None,
@@ -112,10 +433,22 @@ def run_owen_rag_analysis(
             problem_id=problem_id,
             original_verdict=original_verdict,
             compiler_diagnostics=compiler_diagnostics,
+            stdout=stdout,
+            expected_stdout=expected_stdout,
+            output_diff=output_diff,
+            exit_code=exit_code,
+            model_predictions=model_predictions,
             problem_description=problem_description,
             llm_caller=llm_caller,
             db_path=db_path,
             save_to_db=False,
+            output_language=output_language,
+        )
+        annotation = _apply_compiler_failure_diagnostic(
+            annotation,
+            source_code=prep["normalized_code"],
+            compiler_diagnostics=compiler_diagnostics,
+            original_verdict=original_verdict,
             output_language=output_language,
         )
     except OwenAPIError as exc:
@@ -142,7 +475,7 @@ def run_owen_rag_analysis(
         }
 
     # 3. Label Selection & Enrichment
-    raw_labels: list[dict[str, Any]] = annotation.get("labels", [])
+    raw_labels = _deduplicate_report_labels(annotation.get("labels", []))
     classification_status = annotation.get("classification_status", "uncertain")
 
     selected_label_ids: list[str] = []
@@ -177,6 +510,8 @@ def run_owen_rag_analysis(
 
         if certainty == "confirmed_by_owen":
             confirmed_errors.append(enriched)
+        elif certainty == "confirmed_by_compiler":
+            confirmed_errors.append(enriched)
         elif certainty == "probable_error":
             probable_errors.append(enriched)
         elif certainty == "potential_issue":
@@ -207,7 +542,16 @@ def run_owen_rag_analysis(
             if spec:
                 lbl["suggested_fix"] = spec["fix_guide"]
 
-    if classification_status == "no_error" or (
+    compiler_confirmed = any(
+        item.get("evidence_source") == "compiler_diagnostic"
+        for item in enriched_labels
+    )
+    if compiler_confirmed:
+        if (output_language or "").strip().lower() == "en":
+            overall = "The compiler confirmed an undeclared identifier. See the diagnostic evidence and source line below."
+        else:
+            overall = "Trình biên dịch xác nhận có định danh chưa được khai báo. Xem bằng chứng chẩn đoán và dòng nguồn bên dưới."
+    elif classification_status == "no_error" or (
         len(enriched_labels) == 1 and enriched_labels[0]["label_id"] == "QUALITY_NO_ERROR"
     ):
         overall = "Chưa phát hiện lỗi rõ ràng trong mã nguồn dựa trên bằng chứng hiện có (dự đoán của Owen, chưa phải ground truth đã xác minh)."
@@ -225,6 +569,9 @@ def run_owen_rag_analysis(
         "model_name": annotation.get("model_name", ""),
         "analysis_mode": "error_analysis",
         "analysis_status": classification_status,
+        "primary_label": annotation.get("primary_label"),
+        "primary_label_evidence": annotation.get("primary_label_evidence", ""),
+        "insufficient_evidence": annotation.get("insufficient_evidence", True),
         "is_verified_ground_truth": False,
         "prediction_source": "owen_unverified",
         "needs_review": annotation.get("needs_review", False),
@@ -239,6 +586,12 @@ def run_owen_rag_analysis(
         },
         "rag_references": rag_references,
         "validation_warnings": annotation.get("validation_warnings", []),
+        "error_annotations": build_error_annotations(
+            report_labels=enriched_labels,
+            source_code=code,
+            verdict=original_verdict,
+            compiler_diagnostics=compiler_diagnostics,
+        ),
         "analysis_time_ms": round((time.monotonic() - started) * 1000),
     }
 

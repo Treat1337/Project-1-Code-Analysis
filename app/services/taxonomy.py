@@ -212,13 +212,13 @@ DEFAULT_TAXONOMY: list[ErrorLabelSpec] = [
         name_en="Compilation, Linking, or Type Error",
         name_vi="Lỗi biên dịch, liên kết hoặc kiểu khi biên dịch",
         group_name="Syntax & Compilation",
-        description="Thiếu `#include`, gọi hàm sai chữ ký/kiểu tham số, lỗi template hoặc tham chiếu chưa được định nghĩa (undefined reference).",
-        detection_criteria="Compiler diagnostic báo `was not declared in this scope`, `no matching function for call`, `undefined reference`, hoặc lỗi template.",
-        bad_example="int main() { vector<int> a; return 0; } // missing #include <vector>",
+        description="Dùng định danh chưa khai báo (ví dụ biến/hàm chưa được khai báo), thiếu `#include`, gọi hàm sai chữ ký/kiểu tham số, lỗi template hoặc tham chiếu chưa được định nghĩa (undefined reference).",
+        detection_criteria="Compiler diagnostic báo `was not declared in this scope`, `use of undeclared identifier`, `undeclared identifier`, `no matching function for call`, `undefined reference`, hoặc lỗi template.",
+        bad_example="int main() { cout << c++; } // c was not declared",
         good_example="#include <vector>\nusing namespace std;\nint main() { vector<int> a; return 0; }",
         common_causes="Thiếu header chuẩn (`<algorithm>`, `<vector>`, `<cmath>`), sai tên/tham số hàm hoặc thiếu định nghĩa hàm.",
         fix_guide="Thêm đầy đủ `#include` cần thiết và kiểm tra lại chữ ký hàm, kiểu trả về.",
-        rag_topics=["missing include", "undefined reference", "template error", "function signature"],
+        rag_topics=["undeclared identifier", "undeclared variable", "was not declared in this scope", "missing include", "undefined reference", "template error", "function signature"],
     ),
     # 6. Nhóm Lỗi Thiết Kế & Cấu Trúc
     ErrorLabelSpec(

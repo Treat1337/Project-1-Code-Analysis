@@ -27,6 +27,7 @@ from app.config import (
     TAXONOMY_VERSION,
 )
 from app.services.db_store import db_session, ensure_schema
+from app.services.primary_labels import PRIMARY_LABELS
 from app.services.taxonomy import get_taxonomy_summary_for_prompt, get_valid_label_ids
 
 logger = logging.getLogger(__name__)
@@ -51,6 +52,8 @@ class OwenAnnotationOutput(BaseModel):
     problem_id: str = ""
     classification_status: Literal["classified", "uncertain", "unknown", "no_error"]
     labels: list[OwenLabelItem] = Field(default_factory=list)
+    primary_label: str | None = None
+    primary_label_evidence: str = ""
     insufficient_evidence: bool = False
     needs_review: bool = False
 
@@ -115,6 +118,11 @@ def build_owen_annotation_prompt(
     problem_id: str = "",
     original_verdict: str = "",
     compiler_diagnostics: str = "",
+    stdout: str = "",
+    expected_stdout: str = "",
+    output_diff: str = "",
+    exit_code: int | None = None,
+    model_predictions: dict[str, Any] | None = None,
     problem_description: str = "",
     db_path: Path | None = None,
     output_language: str = "vi",
@@ -123,6 +131,7 @@ def build_owen_annotation_prompt(
     numbered = _numbered_code(source_code[:6000])
     diag_block = compiler_diagnostics.strip()[:1500] or "(none)"
     desc_block = problem_description.strip()[:1500] or "(not provided)"
+    predictions_block = json.dumps(model_predictions or {}, ensure_ascii=False)[:2000]
     target_lang = "English" if (output_language or "").strip().lower() == "en" else "Vietnamese"
 
     return (
@@ -140,13 +149,37 @@ def build_owen_annotation_prompt(
         "7. If evidence is insufficient or problem context is missing to decide logic bugs, use "
         "`UNKNOWN_OR_INSUFFICIENT_INFO` and set `insufficient_evidence: true`.\n"
         "8. NEVER invent fake evidence or line numbers. Every line in `suspected_lines` must exist in the numbered code.\n"
-        "9. ONLY use exact `label_id` values from the Approved Error Taxonomy below.\n\n"
+        "9. When compiler_diagnostics reports an undeclared identifier (for example "
+        "'was not declared in this scope', 'use of undeclared identifier', or 'undeclared identifier'), "
+        "classify it as `COMPILE_LINK_OR_TYPE_ERROR`; quote the identifier and diagnostic in evidence, "
+        "and use the compiler-reported source line when it is present. Compiler diagnostics are direct evidence "
+        "and must not be discarded just because the code did not execute.\n"
+        "10. For other compiler errors, classify the specific syntax/compilation issue supported by the diagnostic; "
+        "do not relabel a compile failure as a runtime or output error.\n"
+        "10a. Normalize detailed taxonomy labels to the canonical primary verdict: SYNTAX_*/COMPILE_* -> compile_error; "
+        "LOGIC_*, IO_INPUT_ERROR, IO_OUTPUT_ERROR, TYPE_*, DESIGN_* -> wrong_answer unless evidence proves a pure formatting mismatch; "
+        "RUNTIME_*/MEMORY_* -> runtime_error, PERF_* -> time_limit_exceeded. "
+        "Use presentation_error only for a whitespace/format-only output mismatch.\n"
+        "11. Separately classify the submission's primary verdict using exactly one of these canonical IDs: "
+        "`accepted`, `compile_error`, `memory_limit_exceeded`, `output_limit_exceeded`, "
+        "`presentation_error`, `runtime_error`, `time_limit_exceeded`, `wrong_answer`. "
+        "Return it as `primary_label` with concrete `primary_label_evidence`; use null and an empty evidence "
+        "string when the verdict is uncertain or the evidence is insufficient. Do not copy taxonomy `label_id` "
+        "values into `primary_label`. A compile failure is never a runtime error, and `accepted` requires an "
+        "explicit Accepted verdict from the compiler/test runner.\n"
+        "12. ONLY use exact `label_id` values from the Approved Error Taxonomy below.\n\n"
         f"{taxonomy_text}\n\n"
         "INPUT CONTEXT:\n"
         f"- submission_id: {submission_id}\n"
         f"- problem_id: {problem_id or 'unknown'}\n"
         f"- original_verdict: {original_verdict or 'unknown'}\n"
         f"- compiler_diagnostics: {diag_block}\n"
+        f"- compiler_stderr: {compiler_diagnostics.strip()[:1500] or '(none)'}\n"
+        f"- exit_code: {exit_code if exit_code is not None else '(not provided)'}\n"
+        f"- actual_stdout: {stdout.strip()[:1500] or '(none)'}\n"
+        f"- expected_stdout: {expected_stdout.strip()[:1500] or '(none)'}\n"
+        f"- output_diff: {output_diff.strip()[:1500] or '(none)'}\n"
+        f"- model_predictions: {predictions_block}\n"
         f"- problem_description: {desc_block}\n\n"
         "NUMBERED SOURCE CODE:\n"
         f"```cpp\n{numbered}\n```\n\n"
@@ -166,6 +199,8 @@ def build_owen_annotation_prompt(
         '      "suggested_fix": "Actionable fix"\n'
         "    }\n"
         "  ],\n"
+        '  "primary_label": "one canonical ID above or null",\n'
+        '  "primary_label_evidence": "Direct evidence for the primary verdict, or empty when uncertain",\n'
         '  "insufficient_evidence": false,\n'
         '  "needs_review": false\n'
         "}\n"
@@ -262,6 +297,10 @@ def validate_owen_output(
     submission_id: str,
     problem_id: str,
     source_code: str,
+    original_verdict: str = "",
+    stdout: str = "",
+    expected_stdout: str = "",
+    output_diff: str = "",
     db_path: Path | None = None,
 ) -> tuple[OwenAnnotationOutput, list[str]]:
     """
@@ -285,10 +324,36 @@ def validate_owen_output(
     valid_ids = get_valid_label_ids(active_only=True, db_path=db_path)
     total_lines = max(1, len(source_code.splitlines()))
     warnings: list[str] = []
+    primary_label = normalize_primary_label(
+        output.primary_label or "",
+        original_verdict=original_verdict,
+        stdout=stdout,
+        expected_stdout=expected_stdout,
+        output_diff=output_diff,
+    )
+    primary_label_evidence = output.primary_label_evidence.strip()
+    if output.primary_label and not primary_label:
+        warnings.append(f"Rejected unknown primary_label '{primary_label}'")
+        primary_label_evidence = ""
+    elif primary_label and primary_label not in PRIMARY_LABELS:
+        primary_label = ""
+        primary_label_evidence = ""
+    elif primary_label and not primary_label_evidence:
+        warnings.append("Rejected primary_label without concrete evidence")
+        primary_label = ""
+    if primary_label == "accepted" and normalize_primary_label(original_verdict) != "accepted":
+        warnings.append("Rejected accepted primary_label without an Accepted runner verdict")
+        primary_label = ""
+        primary_label_evidence = ""
+    output = output.model_copy(update={
+        "primary_label": primary_label or None,
+        "primary_label_evidence": primary_label_evidence,
+    })
     filtered_labels: list[OwenLabelItem] = []
 
     for item in output.labels:
-        if item.label_id not in valid_ids:
+        normalized_label_id = normalize_taxonomy_label_id(item.label_id)
+        if normalized_label_id not in valid_ids:
             warnings.append(f"Rejected unknown label_id '{item.label_id}' outside approved taxonomy")
             continue
         valid_lines = [ln for ln in item.suspected_lines if 1 <= ln <= total_lines]
@@ -296,7 +361,10 @@ def validate_owen_output(
             warnings.append(
                 f"Clamped out-of-range suspected_lines for {item.label_id} (code has {total_lines} lines)"
             )
-        filtered_labels.append(item.model_copy(update={"suspected_lines": valid_lines}))
+        filtered_labels.append(item.model_copy(update={
+            "label_id": normalized_label_id,
+            "suspected_lines": valid_lines,
+        }))
 
     if not filtered_labels:
         warnings.append("No valid taxonomy labels remained; marking as unknown/needs_review")
@@ -326,6 +394,64 @@ def validate_owen_output(
     return output, warnings
 
 
+def normalize_taxonomy_label_id(label_id: str) -> str:
+    """Map detailed compiler labels onto the approved taxonomy's compile labels."""
+    normalized = (label_id or "").strip().upper().replace("-", "_").replace(" ", "_")
+    if normalized.startswith("SYNTAX_"):
+        return "SYNTAX_ERROR"
+    if normalized in {"COMPILE_ERROR", "COMPILATION_ERROR"}:
+        return "COMPILE_LINK_OR_TYPE_ERROR"
+    return normalized
+
+
+def normalize_primary_label(
+    label: str,
+    *,
+    original_verdict: str = "",
+    stdout: str = "",
+    expected_stdout: str = "",
+    output_diff: str = "",
+) -> str:
+    """Map canonical and approved taxonomy labels to the current verdict labels."""
+    normalized = (label or "").strip().lower().replace("-", "_").replace(" ", "_")
+    verdict = (original_verdict or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if normalized in PRIMARY_LABELS:
+        if normalized == "accepted" and verdict not in {"accepted", "passed"}:
+            return ""
+        return normalized
+
+    if normalized in {"compile", "compile_error", "compilation_error"}:
+        return "compile_error"
+    if normalized.startswith(("syntax_", "compile_")):
+        return "compile_error"
+    if normalized == "memory_limit_exceeded":
+        return "memory_limit_exceeded"
+    if normalized == "output_limit_exceeded":
+        return "output_limit_exceeded"
+    if normalized == "presentation_error":
+        return "presentation_error"
+    if normalized == "time_limit_exceeded":
+        return "time_limit_exceeded"
+    if normalized in {"accepted", "quality_no_error"}:
+        return "accepted" if verdict in {"accepted", "passed"} else ""
+    if normalized == "unknown_or_insufficient_info" or normalized.startswith("unknown_"):
+        return ""
+    if normalized == "io_output_error" and stdout != expected_stdout and stdout and expected_stdout:
+        if "".join(stdout.split()) == "".join(expected_stdout.split()):
+            return "presentation_error"
+    if normalized.startswith(("logic_", "type_", "design_")) or normalized in {
+        "wrong_answer", "io_input_error", "io_output_error",
+    }:
+        return "wrong_answer"
+    if normalized.startswith(("runtime_", "memory_")):
+        return "runtime_error"
+    if normalized.startswith("perf_"):
+        return "time_limit_exceeded"
+    if output_diff and "whitespace" in output_diff.lower() and verdict in {"wrong_answer", "wa"}:
+        return "presentation_error"
+    return ""
+
+
 def annotate_submission(
     *,
     submission_id: str,
@@ -333,6 +459,11 @@ def annotate_submission(
     problem_id: str = "",
     original_verdict: str = "",
     compiler_diagnostics: str = "",
+    stdout: str = "",
+    expected_stdout: str = "",
+    output_diff: str = "",
+    exit_code: int | None = None,
+    model_predictions: dict[str, Any] | None = None,
     problem_description: str = "",
     llm_caller: Any = None,
     db_path: Path | None = None,
@@ -347,6 +478,11 @@ def annotate_submission(
         problem_id=problem_id,
         original_verdict=original_verdict,
         compiler_diagnostics=compiler_diagnostics,
+        stdout=stdout,
+        expected_stdout=expected_stdout,
+        output_diff=output_diff,
+        exit_code=exit_code,
+        model_predictions=model_predictions,
         problem_description=problem_description,
         db_path=db_path,
         output_language=output_language,
@@ -358,6 +494,10 @@ def annotate_submission(
         submission_id=submission_id,
         problem_id=problem_id,
         source_code=source_code,
+        original_verdict=original_verdict,
+        stdout=stdout,
+        expected_stdout=expected_stdout,
+        output_diff=output_diff,
         db_path=db_path,
     )
 
@@ -375,6 +515,15 @@ def annotate_submission(
         "original_verdict": original_verdict,
         "classification_status": validated.classification_status,
         "labels": [lbl.model_dump() for lbl in validated.labels],
+        "primary_label": (
+            validated.primary_label
+            if validated.classification_status == "classified"
+            and not validated.insufficient_evidence
+            and not validated.needs_review
+            and not verification["needs_review"]
+            else None
+        ),
+        "primary_label_evidence": validated.primary_label_evidence,
         "insufficient_evidence": validated.insufficient_evidence,
         "needs_review": validated.needs_review or verification["needs_review"],
         "verification_status": verification["status"],

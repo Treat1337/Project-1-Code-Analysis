@@ -13,14 +13,29 @@ Extracted from server.py and app/main.py. Preserves:
 from __future__ import annotations
 
 import re
+import json
+import logging
+import threading
 import time
+from pathlib import Path
 from typing import Any
 
 import requests
 from fastapi import APIRouter, HTTPException
 
-from app.config import CODE_NET_METADATA, PROBLEM_DESCRIPTIONS, QWEN_BASE_URL, QWEN_MODEL
+from app.config import (
+    ASTNN_MODEL_DIR,
+    CLASSIFIER_MODEL_PATH,
+    CODE_NET_METADATA,
+    CODEBERT_MODEL_DIR,
+    DATASET_DIR,
+    NEURAL_MODEL_DIR,
+    PROBLEM_DESCRIPTIONS,
+    QWEN_BASE_URL,
+    QWEN_MODEL,
+)
 from app.services.problem_constraints import load_problem_metadata_map, resolve_problem_context
+from app.services.primary_labels import PRIMARY_LABELS
 from app.schemas.schemas import (
     ApiAiRequest,
     ClassifyRequest,
@@ -30,6 +45,96 @@ from app.schemas.schemas import (
 )
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
+
+_MODEL_NAMES = ("astnn", "codebert", "codeclassifier")
+_MODEL_CACHE: dict[str, tuple[Any, list[str], str]] = {}
+_MODEL_CACHE_LOCK = threading.Lock()
+_MODEL_PREDICTION_LOCKS = {name: threading.Lock() for name in _MODEL_NAMES}
+
+
+def _load_predictor(model_name: str) -> tuple[Any, list[str], str]:
+    with _MODEL_CACHE_LOCK:
+        cached = _MODEL_CACHE.get(model_name)
+        if cached is not None:
+            return cached
+
+        if model_name == "astnn":
+            from app.services.neural_classifier import TrainedCodeClassifier
+
+            model = TrainedCodeClassifier(ASTNN_MODEL_DIR)
+            version = str(getattr(model.model, "model_version", ""))
+            labels = list(getattr(model.model, "labels", []))
+        elif model_name == "codebert":
+            from app.services.neural_classifier import TrainedCodeClassifier
+
+            model = TrainedCodeClassifier(CODEBERT_MODEL_DIR)
+            version = str(getattr(model.model, "model_version", ""))
+            labels = list(getattr(model.model, "labels", []))
+        elif model_name == "codeclassifier":
+            from app.services.classifier import CodeClassifier
+
+            dataset_path = DATASET_DIR / "codenet_dataset.csv"
+            model = CodeClassifier(
+                dataset_path,
+                neural_model_dir=Path(NEURAL_MODEL_DIR) if NEURAL_MODEL_DIR else None,
+                trained_model_path=CLASSIFIER_MODEL_PATH,
+            )
+            if model.neural_model is not None:
+                wrapped = model.neural_model.model
+                labels = list(getattr(wrapped, "labels", []))
+                version = str(getattr(wrapped, "model_version", ""))
+            elif model.pipeline is not None:
+                labels = [str(label) for label in model.pipeline.named_steps["classifier"].classes_]
+                version = str(CLASSIFIER_MODEL_PATH.name)
+            else:
+                labels = []
+                version = ""
+        else:
+            raise ValueError(f"Unknown model name: {model_name}")
+
+        loaded = (model, labels, version)
+        _MODEL_CACHE[model_name] = loaded
+        return loaded
+
+
+def _predict_single_model(request: ClassifyRequest, model_name: str) -> dict[str, Any]:
+    try:
+        model, supported_labels, version = _load_predictor(model_name)
+        with _MODEL_PREDICTION_LOCKS[model_name]:
+            prediction = model.predict(
+                request.code,
+                request.compiler_message,
+                request.problem_description,
+                request.sample_input,
+                request.sample_output,
+                problem_id=request.problem_id,
+            ) if model_name != "codeclassifier" else model.predict(
+                request.code,
+                request.compiler_message,
+                request.problem_description,
+                request.sample_input,
+                request.sample_output,
+            )
+        result = dict(prediction)
+        result["supported_labels"] = supported_labels
+        result["model_version"] = result.get("model_version") or version
+        if result.get("available") and result.get("label") not in PRIMARY_LABELS:
+            result = {
+                "available": False,
+                "reason": f"Model returned unsupported primary label: {result.get('label')!r}",
+                "supported_labels": supported_labels,
+                "model_version": version,
+            }
+        return result
+    except Exception as exc:
+        logger.exception("Model inference failed for %s", model_name)
+        return {
+            "available": False,
+            "reason": str(exc),
+            "supported_labels": [],
+            "model_version": "",
+        }
 
 
 def _extract_plain_text(html_source: str) -> str:
@@ -219,7 +324,7 @@ def api_owen_rag_analysis(request: OwenAnalysisRequest) -> dict[str, Any]:
         code=request.code,
         problem_id=request.problem_id or "",
         original_verdict=request.verdict,
-        compiler_diagnostics=request.compiler_message,
+        compiler_diagnostics=request.compiler_stderr or request.compiler_message,
         problem_description=desc,
         output_language=out_lang,
     )
@@ -227,19 +332,43 @@ def api_owen_rag_analysis(request: OwenAnalysisRequest) -> dict[str, Any]:
 
 @router.post("/api/models/predict")
 def predict_models(request: ClassifyRequest) -> dict[str, Any]:
-    """
-    Endpoint called by the Go backend during Submit.
-    Delegates exclusively to the Owen + Label-based RAG pipeline
-    (legacy ASTNN, CodeBERT, CodeClassifier removed).
-    """
+    """Run the requested model-labeling or user-triggered Owen analysis stage."""
+    if request.stage == "models":
+        started = time.monotonic()
+        model_names = [request.model_name] if request.model_name else list(_MODEL_NAMES)
+        predictions = {
+            name: _predict_single_model(request, name)
+            for name in model_names
+        }
+        versions = {
+            name: str(prediction.get("model_version") or "")
+            for name, prediction in predictions.items()
+        }
+        response: dict[str, Any] = {
+            "model_predictions": predictions,
+            "model_version": versions,
+            "pipeline_version": "three-model-labeling-v1",
+            "analysis_time_ms": round((time.monotonic() - started) * 1000),
+        }
+        response.update(predictions)
+        return response
+
     from app.services.owen_rag_pipeline import run_owen_rag_analysis
 
     desc, _, _ = _get_problem_context_for_request(request)
     report = run_owen_rag_analysis(
         code=request.code,
         problem_id=request.problem_id or "",
-        compiler_diagnostics=request.compiler_message,
-        problem_description=desc,
+        submission_id=request.submission_id or "live_analysis",
+        original_verdict=request.submission_verdict or request.verdict or "",
+        compiler_diagnostics=request.compiler_stderr or request.compiler_message,
+        stdout=request.stdout,
+        expected_stdout=request.expected_stdout,
+        output_diff=request.output_diff,
+        exit_code=request.exit_code,
+        model_predictions=request.model_predictions,
+        problem_description=request.problem_description or desc,
+        output_language=request.output_language,
     )
     return {
         "owen_rag": report,

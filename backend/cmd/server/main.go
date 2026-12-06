@@ -39,16 +39,19 @@ func main() {
 	userRepo := repositories.NewUserRepository(db)
 	sessionRepo := repositories.NewSessionRepository(db)
 	submissionRepo := repositories.NewSubmissionRepository(db)
+	errorAnnotationRepo := repositories.NewErrorAnnotationRepository(db)
 	authService := services.NewAuthService(userRepo, sessionRepo, cfg.SessionTTL, cfg.SessionTokenPepper)
 
 	compilerClient := services.NewHTTPCompilerClient(cfg.CompilerServiceURL, cfg.CompilerRunPath, cfg.CompilerTimeout)
 	aiClient := services.NewHTTPAIClient(cfg.AIServiceURL, cfg.AIPredictPath, cfg.AITimeout)
 	codeService := services.NewCodeService(compilerClient, aiClient, submissionRepo, cfg.MaxCodeBytes, cfg.PipelineVersion)
+	codeService.SetErrorAnnotationRepository(errorAnnotationRepo)
 
 	authHandler := handlers.NewAuthHandler(authService, cfg)
 	healthHandler := handlers.NewHealthHandler(db)
 	codeHandler := handlers.NewCodeHandler(codeService)
 	submissionHandler := handlers.NewSubmissionHandler(codeService)
+	submissionHandler.SetUserRepository(userRepo)
 
 	router := routes.NewRouter(routes.Dependencies{
 		Config:            cfg,

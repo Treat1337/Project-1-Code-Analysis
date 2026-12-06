@@ -7,6 +7,20 @@ import time
 from typing import Any
 
 
+def _compare_output(actual: str, expected: str) -> str:
+    """Return ACCEPTED, PRESENTATION_ERROR, or WRONG_ANSWER."""
+    if actual.split() != expected.split():
+        return "WRONG_ANSWER"
+
+    def normalized_lines(output: str) -> list[str]:
+        normalized = output.replace("\r\n", "\n").replace("\r", "\n").strip()
+        return [line.strip() for line in normalized.split("\n")] if normalized else []
+
+    if normalized_lines(actual) == normalized_lines(expected):
+        return "ACCEPTED"
+    return "PRESENTATION_ERROR"
+
+
 def main() -> None:
     request = json.load(sys.stdin)
     source = request["source"]
@@ -92,17 +106,17 @@ def main() -> None:
             break
 
         expected = case["expected_stdout"]
-        passed = stdout.split() == expected.split()
+        output_verdict = _compare_output(stdout, expected)
         results.append(
             {
                 "case": index,
-                "status": "PASSED" if passed else "WRONG_ANSWER",
+                "status": "PASSED" if output_verdict == "ACCEPTED" else output_verdict,
                 "stdout": stdout,
                 "expected_stdout": expected,
             }
         )
-        if not passed:
-            verdict = "WRONG_ANSWER"
+        if output_verdict != "ACCEPTED":
+            verdict = output_verdict
             diagnostic = f"Output did not match expected output on test case {index}"
             break
 

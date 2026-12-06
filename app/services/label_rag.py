@@ -382,9 +382,11 @@ def retrieve_for_labels(
 ) -> dict[str, list[dict[str, Any]]]:
     """Retrieve isolated RAG evidence per detected label_id."""
     results: dict[str, list[dict[str, Any]]] = {}
+    seen_label_ids: set[str] = set()
     for lbl_id in label_ids:
-        if not lbl_id or lbl_id == "UNKNOWN_OR_INSUFFICIENT_INFO":
+        if not lbl_id or lbl_id == "UNKNOWN_OR_INSUFFICIENT_INFO" or lbl_id in seen_label_ids:
             continue
+        seen_label_ids.add(lbl_id)
         hits = retrieve_for_label(
             label_id=lbl_id,
             query=query,

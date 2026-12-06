@@ -80,10 +80,21 @@ class ClassifyRequest(BaseModel):
     code: str = Field(min_length=1, max_length=MAX_CODE_BYTES)
     problem_id: str | None = Field(default=None, pattern=r"^p\d{5}$")
     compiler_message: str = Field(default="", max_length=8192)
+    compiler_stderr: str = Field(default="", max_length=8192)
     problem_description: str = Field(default="", max_length=32768)
     sample_input: str = Field(default="", max_length=16384)
     sample_output: str = Field(default="", max_length=16384)
+    stdout: str = Field(default="", max_length=8192)
+    expected_stdout: str = Field(default="", max_length=8192)
+    output_diff: str = Field(default="", max_length=8192)
+    exit_code: int | None = None
+    model_predictions: dict[str, object] = Field(default_factory=dict)
     output_language: str = Field(default="vi", pattern=r"^(vi|en)$")
+    submission_id: str = Field(default="")
+    verdict: str = Field(default="", max_length=64)
+    submission_verdict: str = Field(default="", max_length=64)
+    stage: Literal["models", "owen"] = "owen"
+    model_name: Literal["astnn", "codebert", "codeclassifier"] | None = None
 
     @field_validator("code")
     @classmethod

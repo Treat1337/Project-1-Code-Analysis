@@ -49,9 +49,9 @@ func (r *UserRepository) Create(ctx context.Context, username string, email *str
 		var emailVal sql.NullString
 		err = tx.QueryRowContext(
 			ctx,
-			`SELECT id, username, email, role, password_hash, created_at FROM users WHERE id = ?`,
+			`SELECT id, username, email, role, password_hash, created_at, show_error_labels, only_with_line_evidence FROM users WHERE id = ?`,
 			id,
-		).Scan(&created.ID, &created.Username, &emailVal, &created.Role, &created.PasswordHash, &created.CreatedAt)
+		).Scan(&created.ID, &created.Username, &emailVal, &created.Role, &created.PasswordHash, &created.CreatedAt, &created.ShowErrorLabels, &created.OnlyWithLineEvidence)
 		if err != nil {
 			return fmt.Errorf("select created user: %w", err)
 		}
@@ -72,9 +72,9 @@ func (r *UserRepository) GetByUsernameOrEmail(ctx context.Context, identifier st
 
 	err := r.db.QueryRowContext(
 		ctx,
-		`SELECT id, username, email, role, password_hash, created_at FROM users WHERE username = ? OR email = ?`,
+		`SELECT id, username, email, role, password_hash, created_at, show_error_labels, only_with_line_evidence FROM users WHERE username = ? OR email = ?`,
 		identifier, identifier,
-	).Scan(&user.ID, &user.Username, &emailVal, &user.Role, &user.PasswordHash, &user.CreatedAt)
+	).Scan(&user.ID, &user.Username, &emailVal, &user.Role, &user.PasswordHash, &user.CreatedAt, &user.ShowErrorLabels, &user.OnlyWithLineEvidence)
 	if errors.Is(err, sql.ErrNoRows) {
 		return models.User{}, ErrUserNotFound
 	}
@@ -110,9 +110,9 @@ func (r *UserRepository) GetByUsername(ctx context.Context, username string) (mo
 
 	err := r.db.QueryRowContext(
 		ctx,
-		`SELECT id, username, email, password_hash, created_at FROM users WHERE username = ?`,
+		`SELECT id, username, email, role, password_hash, created_at, show_error_labels, only_with_line_evidence FROM users WHERE username = ?`,
 		username,
-	).Scan(&user.ID, &user.Username, &emailVal, &user.PasswordHash, &user.CreatedAt)
+	).Scan(&user.ID, &user.Username, &emailVal, &user.Role, &user.PasswordHash, &user.CreatedAt, &user.ShowErrorLabels, &user.OnlyWithLineEvidence)
 	if errors.Is(err, sql.ErrNoRows) {
 		return models.User{}, ErrUserNotFound
 	}
@@ -133,9 +133,9 @@ func (r *UserRepository) GetByID(ctx context.Context, id int64) (models.User, er
 
 	err := r.db.QueryRowContext(
 		ctx,
-		`SELECT id, username, email, role, password_hash, created_at FROM users WHERE id = ?`,
+		`SELECT id, username, email, role, password_hash, created_at, show_error_labels, only_with_line_evidence FROM users WHERE id = ?`,
 		id,
-	).Scan(&user.ID, &user.Username, &emailVal, &user.Role, &user.PasswordHash, &user.CreatedAt)
+	).Scan(&user.ID, &user.Username, &emailVal, &user.Role, &user.PasswordHash, &user.CreatedAt, &user.ShowErrorLabels, &user.OnlyWithLineEvidence)
 	if errors.Is(err, sql.ErrNoRows) {
 		return models.User{}, ErrUserNotFound
 	}
@@ -147,6 +147,38 @@ func (r *UserRepository) GetByID(ctx context.Context, id int64) (models.User, er
 		user.Email = &e
 	}
 	return user, nil
+}
+
+func (r *UserRepository) GetErrorLabelSettings(ctx context.Context, userID int64) (bool, bool, error) {
+	var show, only bool
+	err := r.db.QueryRowContext(
+		ctx,
+		`SELECT show_error_labels, only_with_line_evidence FROM users WHERE id = ?`,
+		userID,
+	).Scan(&show, &only)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, false, ErrUserNotFound
+	}
+	if err != nil {
+		return false, false, fmt.Errorf("get error label settings: %w", err)
+	}
+	return show, only, nil
+}
+
+func (r *UserRepository) UpdateErrorLabelSettings(ctx context.Context, userID int64, show, only bool) error {
+	res, err := r.db.ExecContext(
+		ctx,
+		`UPDATE users SET show_error_labels = ?, only_with_line_evidence = ? WHERE id = ?`,
+		show, only, userID,
+	)
+	if err != nil {
+		return fmt.Errorf("update error label settings: %w", err)
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		return ErrUserNotFound
+	}
+	return nil
 }
 
 func isUniqueConstraintError(err error) bool {

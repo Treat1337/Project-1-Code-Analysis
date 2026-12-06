@@ -183,6 +183,28 @@
 
         <div class="card-panel">
           <div class="card-title">
+            <span data-i18n="account.errorLabelSettingsTitle">Error Labels Settings</span>
+          </div>
+          <div style="display:flex; flex-direction:column; gap:12px;">
+            <label style="display:flex; align-items:flex-start; justify-content:space-between; gap:16px;">
+              <span>
+                <strong data-i18n="account.showErrorLabels">Hiển thị nhãn lỗi</strong>
+                <div data-i18n="account.showErrorLabelsHelp" style="font-size:12px; color:var(--text-muted); margin-top:3px;">Hiển thị nhãn, highlight dòng code và giải thích khi có bằng chứng hợp lệ.</div>
+              </span>
+              <input id="toggleShowErrorLabels" type="checkbox" checked style="width:18px; height:18px;">
+            </label>
+            <label style="display:flex; align-items:flex-start; justify-content:space-between; gap:16px;">
+              <span>
+                <strong data-i18n="account.onlyLineEvidence">Chỉ hiển thị annotation có vị trí dòng</strong>
+                <div data-i18n="account.onlyLineEvidenceHelp" style="font-size:12px; color:var(--text-muted); margin-top:3px;">Lọc bỏ nhận định chưa xác định được dòng code.</div>
+              </span>
+              <input id="toggleOnlyLineEvidence" type="checkbox" style="width:18px; height:18px;">
+            </label>
+          </div>
+        </div>
+
+        <div class="card-panel">
+          <div class="card-title">
             <span data-i18n="account.infoTitle">Thông tin tài khoản</span>
             <div style="display: flex; gap: 8px;">
               <button class="btn" id="btnOpenChangePassword" data-i18n="account.changePwdBtn">Đổi mật khẩu</button>
@@ -229,6 +251,19 @@
           </div>
         </div>
 
+        <div class="card-panel" id="labeledErrorStatsCard">
+          <div class="card-title">
+            <span data-i18n="account.labeledStatsTitle">Labeled Error Statistics</span>
+          </div>
+          <p data-i18n="account.labeledStatsDescription" style="font-size: 12.5px; color: var(--text-muted); margin: -2px 0 12px;">
+            Thống kê các nhãn lỗi được AI phân tích từ những bài submission của bạn. Số liệu này phản ánh kết quả gán nhãn AI, không phải kết quả biên dịch thô.
+          </p>
+          <div class="stats-grid" id="labeledErrorStatsGrid"></div>
+          <div id="labeledErrorStatsEmpty" data-i18n="account.labeledStatsEmpty" style="display:none; color:var(--text-muted); font-size:13px;">
+            Chưa có dữ liệu nhãn lỗi AI.
+          </div>
+        </div>
+
         <div class="card-panel">
           <div class="card-title">
             <span data-i18n="account.historyTitle">Lịch sử nộp bài</span>
@@ -237,11 +272,11 @@
             <input type="text" class="form-input" id="histSearch" data-i18n-placeholder="account.searchPlaceholder" placeholder="Tìm theo mã bài..." style="min-width: 200px;">
             <select class="select-dropdown" id="histStatusFilter" style="height: 36px;">
               <option value="" data-i18n="account.allStatuses">Tất cả trạng thái</option>
-              <option value="completed">completed</option>
-              <option value="compile_error">compile_error</option>
-              <option value="partial_error">partial_error</option>
-              <option value="failed">failed</option>
-              <option value="processing">processing</option>
+              <option value="completed" data-i18n="account.statusCompleted">completed</option>
+              <option value="compile_error" data-i18n="account.statusCompileError">compile_error</option>
+              <option value="partial_error" data-i18n="account.statusPartialError">partial_error</option>
+              <option value="failed" data-i18n="account.statusFailed">failed</option>
+              <option value="processing" data-i18n="account.statusProcessing">processing</option>
             </select>
             <select class="select-dropdown" id="histSort" style="height: 36px;">
               <option value="newest" data-i18n="account.newestFirst">Mới nhất trước</option>
@@ -343,11 +378,11 @@
             <div style="display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; align-items: center;">
               <select class="select-dropdown" id="adminVerifyStatusFilter" style="height: 34px;">
                 <option value="" data-i18n="account.allStatuses">Tất cả trạng thái</option>
-                <option value="PENDING_REVIEW" selected>PENDING_REVIEW</option>
-                <option value="VERIFIED">VERIFIED</option>
-                <option value="UNCERTAIN">UNCERTAIN</option>
-                <option value="REJECTED">REJECTED</option>
-                <option value="UNKNOWN">UNKNOWN</option>
+                <option value="PENDING_REVIEW" selected data-i18n="admin.statusPending">PENDING_REVIEW</option>
+                <option value="VERIFIED" data-i18n="admin.statusVerified">VERIFIED</option>
+                <option value="UNCERTAIN" data-i18n="admin.statusUncertain">UNCERTAIN</option>
+                <option value="REJECTED" data-i18n="admin.statusRejected">REJECTED</option>
+                <option value="UNKNOWN" data-i18n="admin.statusUnknown">UNKNOWN</option>
               </select>
               <button class="btn" id="btnAdminRefreshAnnotations" data-i18n="common.refresh" style="height: 34px;">↻ Làm mới</button>
               <button class="btn btn-run" id="btnAdminExportVerified" data-i18n="admin.exportVerified" style="height: 34px;">Xuất dữ liệu đã duyệt</button>
@@ -382,7 +417,7 @@
           <div id="detailCompilerBox" style="font-size: 13px; color: var(--text-secondary);"></div>
         </div>
 
-        <div class="card-panel">
+        <div class="card-panel" id="detailErrorLabelsCard">
           <div class="card-title">
             <span data-i18n="detail.owenTitle">Phân loại lỗi Owen &amp; Báo cáo RAG (Phân tích tự động chưa kiểm chứng)</span>
             <span id="detailModelVersions" style="font-size: 12px; color: var(--text-muted);"></span>

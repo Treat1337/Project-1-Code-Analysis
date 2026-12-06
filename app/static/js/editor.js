@@ -225,7 +225,7 @@ function initEditorEvents() {
   const btnReset = document.getElementById("btnResetCode");
   if (btnReset) {
     btnReset.addEventListener("click", () => {
-      if (confirm("Reset code editor to starter template?")) {
+      if (confirm(window.i18n.t("problem.confirmResetCode"))) {
         if (window.state) {
           window.state.code = (window.starterTemplates && window.starterTemplates[window.state.language]) || "";
           codeEditor.value = window.state.code;

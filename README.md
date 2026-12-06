@@ -193,6 +193,8 @@ Mở trình duyệt tại: **http://127.0.0.1:8000**
 - Nhấn nút **Run** → code được gửi tới FastAPI server.py để biên dịch và chạy.
 - **Kết quả Run KHÔNG được lưu vào lịch sử.**
 - Hiển thị: stdout, stderr, exit code, thời gian thực thi.
+- So sánh kết quả bỏ qua CRLF/LF và khoảng trắng đầu/cuối dòng; nếu các token giống nhau nhưng cách chia dòng khác, verdict là **Presentation Error**. Token nội dung khác là **Wrong Answer**.
+- Nếu dùng Docker sandbox, build lại runner image sau khi cập nhật mã: `docker build -t code-analysis-runner:latest runner` (chạy tại thư mục gốc dự án).
 
 ### Submit (Nộp bài)
 
@@ -233,10 +235,12 @@ Nhấn **username** → **Logout**.
 | `GET` | `/api/auth/me` | Cookie | Thông tin tài khoản hiện tại |
 | `POST` | `/api/auth/change-password` | Cookie + CSRF | Đổi mật khẩu |
 | `POST` | `/api/code/run` | Cookie + CSRF | Chạy code (không lưu) |
-| `POST` | `/api/code/submit` | Cookie + CSRF | Submit + phân tích AI + lưu |
+| `POST` | `/api/code/submit` | Cookie + CSRF | Chấm compiler, chạy ba model gán nhãn ban đầu và lưu submission |
 | `GET` | `/api/submissions` | Cookie | Danh sách submissions |
 | `GET` | `/api/submissions/stats` | Cookie | Thống kê submissions |
+| `GET` | `/api/submissions/labeled-error-stats` | Cookie | Thống kê dự đoán lỗi hợp lệ của ba model, được Owen thay thế khi có nhãn override, cùng fallback dữ liệu cũ |
 | `GET` | `/api/submissions/{id}` | Cookie | Chi tiết một submission |
+| `POST` | `/api/submissions/{id}/ai-analysis` | Cookie + CSRF | Phân tích Owen cho submission đã lưu; trả report và annotation lỗi riêng biệt |
 | `DELETE` | `/api/submissions/{id}` | Cookie + CSRF | Xóa submission |
 
 ### FastAPI server.py (port 8000)
@@ -252,10 +256,24 @@ Nhấn **username** → **Logout**.
 
 | Method | Endpoint | Mô tả |
 |--------|----------|-------|
-| `POST` | `/api/models/predict` | Phân tích code: ASTNN + CodeBERT + CodeClassifier |
+| `POST` | `/api/models/predict` | `stage=models`: dự đoán riêng ASTNN/CodeBERT/CodeClassifier; `stage=owen`: Owen + RAG |
 | `POST` | `/analyze` | ASTNN phân tích cấu trúc AST |
 | `POST` | `/run` | Chạy code (AI service) |
 | `POST` | `/classify` | CodeClassifier phân loại |
+
+---
+
+## Gán nhãn submission hai giai đoạn
+
+Nhãn chính sử dụng đúng tám ID verdict hiện có: `accepted`, `compile_error`, `memory_limit_exceeded`, `output_limit_exceeded`, `presentation_error`, `runtime_error`, `time_limit_exceeded` và `wrong_answer`. Verdict compiler/test runner vẫn là kết quả chính thức riêng, không bị nhãn AI ghi đè.
+
+- **Submit:** Go lưu kết quả compiler rồi gọi FastAPI với `stage="models"` để lấy dự đoán độc lập từ ASTNN, CodeBERT và CodeClassifier. Confidence và nhãn hỗ trợ thực tế của từng checkpoint được lưu cùng dự đoán; confidence không được so sánh giữa các model. Chỉ khi cả ba kết quả hợp lệ và đồng thuận mới tạo nhãn hiện tại ban đầu. Nếu thiếu model, bất đồng hoặc xung đột với bằng chứng compiler, submission vẫn được lưu nhưng nhãn hiện tại để trống.
+- **AI Analysis:** Chỉ khi người dùng chủ động phân tích submission đã lưu, Go gọi `stage="owen"`. Owen chỉ thay nhãn hiện tại khi trả về một trong tám ID, có bằng chứng, trạng thái `classified`, không thiếu bằng chứng và không yêu cầu review. Kết quả không hợp lệ/lỗi giữ nguyên nhãn và annotations trước đó.
+- **Compiler diagnostics:** Khi compiler verdict hoặc diagnostic xác nhận biên dịch thất bại, lỗi `SYNTAX_*` được chuẩn hóa về taxonomy `SYNTAX_ERROR`; các lỗi biên dịch khác dùng `COMPILE_LINK_OR_TYPE_ERROR`. Owen report được đánh dấu `compile_error` với bằng chứng từ compiler, không bị rơi vào `UNKNOWN_OR_INSUFFICIENT_INFO`. Legacy compile failures cũng không được tính vào unknown trong Account statistics.
+- **Nguồn và dữ liệu:** `current_label` là nhãn hiệu lực duy nhất; `label_source` cho biết `models` hay `owen`. Dự đoán từng model và báo cáo Owen được lưu riêng. Nhãn cùng annotations được cập nhật trong một transaction; cập nhật model đến muộn không ghi đè nhãn Owen.
+- **Account statistics:** Khi chưa có nhãn Owen, mỗi dự đoán hợp lệ từ ASTNN, CodeBERT và CodeClassifier được đếm riêng trong sáu nhãn lỗi hiển thị. Dự đoán không khả dụng, rỗng, không hợp lệ hoặc `accepted` bị bỏ qua. Khi nhãn Owen hợp lệ được lưu, các dự đoán model của submission đó không còn được cộng; chỉ nhãn Owen hiện tại được tính một lần.
+- **Giới hạn checkpoint:** Các checkpoint đang cấu hình chỉ hỗ trợ một phần trong tám lớp. API trả `supported_labels` theo khả năng thực tế; lớp không được model hỗ trợ không bị suy đoán hoặc ánh xạ sang lớp khác. Vì vậy nhãn ban đầu có thể chưa được gán cho tới khi có kết quả đồng thuận hợp lệ.
+- **Migration:** `backend/migrations/007_submission_labels.sql` mở rộng schema submissions theo hướng tương thích với dữ liệu cũ; submission chưa có nhãn hiện tại tiếp tục dùng dữ liệu annotation lịch sử làm fallback cho thống kê.
 
 ---
 

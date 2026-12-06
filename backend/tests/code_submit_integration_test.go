@@ -10,12 +10,14 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"code-analysis-backend/internal/config"
 	"code-analysis-backend/internal/database"
 	"code-analysis-backend/internal/handlers"
+	"code-analysis-backend/internal/models"
 	"code-analysis-backend/internal/repositories"
 	"code-analysis-backend/internal/routes"
 	"code-analysis-backend/internal/services"
@@ -78,6 +80,7 @@ func setupCodeTestEnv(t *testing.T, comp services.CompilerClient, ai services.AI
 	submissionRepo := repositories.NewSubmissionRepository(db)
 	authService := services.NewAuthService(userRepo, sessionRepo, cfg.SessionTTL, cfg.SessionTokenPepper)
 	codeService := services.NewCodeService(comp, ai, submissionRepo, cfg.MaxCodeBytes, cfg.PipelineVersion)
+	codeService.SetErrorAnnotationRepository(repositories.NewErrorAnnotationRepository(db))
 
 	router := routes.NewRouter(routes.Dependencies{
 		Config:            cfg,
@@ -150,6 +153,19 @@ func defaultWorkingCompiler() services.CompilerClient {
 func defaultWorkingAI() services.AIClient {
 	return stubAIClient{
 		fn: func(ctx context.Context, req services.AIPredictRequest) (services.AIPredictResult, error) {
+			if req.Stage == "models" {
+				return services.AIPredictResult{
+					ModelPredictions: map[string]services.ModelPrediction{
+						"astnn":          {Available: true, Label: "accepted"},
+						"codebert":       {Available: true, Label: "accepted"},
+						"codeclassifier": {Available: true, Label: "accepted"},
+					},
+					ModelVersion: map[string]string{
+						"astnn": "astnn-test", "codebert": "codebert-test", "codeclassifier": "classifier-test",
+					},
+					PipelineVersion: "three-model-labeling-v1",
+				}, nil
+			}
 			return services.AIPredictResult{
 				OwenRAG: map[string]any{
 					"pipeline_version":         "owen-rag-v1",
@@ -228,8 +244,8 @@ func TestRunAndSubmitWorkflows(t *testing.T) {
 		if i == 1 {
 			firstSubID = resp.Submission.ID
 		}
-		if resp.Analysis.ServiceStatus.Compiler != "ok" || resp.Analysis.ServiceStatus.AI != "skipped" {
-			t.Fatalf("unexpected service status (expected AI skipped on submit): %+v", resp.Analysis.ServiceStatus)
+		if resp.Analysis.ServiceStatus.Compiler != "ok" || resp.Analysis.ServiceStatus.AI != "ok" {
+			t.Fatalf("unexpected service status after model labeling: %+v", resp.Analysis.ServiceStatus)
 		}
 	}
 
@@ -326,6 +342,485 @@ func TestRunAndSubmitWorkflows(t *testing.T) {
 	}
 }
 
+func TestTwoStageLabelsPersistAndOwenOverridesAtomically(t *testing.T) {
+	var owenRuns int
+	ai := stubAIClient{
+		fn: func(ctx context.Context, req services.AIPredictRequest) (services.AIPredictResult, error) {
+			switch req.Stage {
+			case "models":
+				return services.AIPredictResult{
+					ModelPredictions: map[string]services.ModelPrediction{
+						"astnn":          {Available: true, Label: "wrong_answer", Confidence: 0.51},
+						"codebert":       {Available: true, Label: "wrong_answer", Confidence: 0.99},
+						"codeclassifier": {Available: true, Label: "wrong_answer", Confidence: 0.62},
+					},
+					ModelVersion: map[string]string{
+						"astnn": "astnn-test", "codebert": "codebert-test", "codeclassifier": "classifier-test",
+					},
+				}, nil
+			case "owen":
+				owenRuns++
+				label := "runtime_error"
+				if owenRuns == 3 {
+					label = "not_a_canonical_label"
+				}
+				if owenRuns == 4 {
+					return services.AIPredictResult{}, fmt.Errorf("%w: test timeout", services.ErrAIServiceTimeout)
+				}
+				return services.AIPredictResult{
+					OwenRAG: map[string]any{
+						"analysis_status":        "classified",
+						"classification_status":  "classified",
+						"primary_label":          label,
+						"primary_label_evidence": "Owen evidence from the source and execution context.",
+						"insufficient_evidence":  false,
+						"needs_review":           false,
+						"error_annotations": []any{
+							map[string]any{
+								"label_id":        "runtime_error",
+								"line_start":      float64(1),
+								"line_end":        float64(1),
+								"evidence_source": "runtime_test",
+								"reason":          "The execution fails on this line.",
+							},
+						},
+					},
+					ModelVersion:    map[string]string{"owen": "owen-test"},
+					PipelineVersion: "owen-rag-test",
+				}, nil
+			default:
+				t.Fatalf("unexpected AI stage %q", req.Stage)
+				return services.AIPredictResult{}, nil
+			}
+		},
+	}
+	env, db := setupCodeTestEnv(t, defaultWorkingCompiler(), ai)
+	client, csrf := registerAndLogin(t, env, "two_stage_user")
+
+	response, body := postJSON(t, client, env.baseURL+"/api/code/submit", map[string]any{
+		"problem_id": "p00001",
+		"language":   "cpp",
+		"code":       "int main() { return 0; }",
+	}, map[string]string{"X-CSRF-Token": csrf})
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("submit status = %d (%s), want 201", response.StatusCode, body)
+	}
+	var submitted services.SubmitResponse
+	if err := json.Unmarshal(body, &submitted); err != nil {
+		t.Fatalf("decode submit: %v", err)
+	}
+	if submitted.Submission.CurrentLabel != "wrong_answer" || submitted.Submission.LabelSource != "models" {
+		t.Fatalf("initial model label = %q from %q, want wrong_answer from models",
+			submitted.Submission.CurrentLabel, submitted.Submission.LabelSource)
+	}
+	if submitted.Submission.Status != "completed" ||
+		submitted.Analysis.Compiler.Verdict != "Accepted" {
+		t.Fatalf("model label changed the official compiler result: %+v", submitted)
+	}
+	var savedPredictions map[string]services.ModelPrediction
+	if err := json.Unmarshal(submitted.Submission.ModelPredictions, &savedPredictions); err != nil {
+		t.Fatalf("decode saved model predictions: %v", err)
+	}
+	if len(savedPredictions) != 3 {
+		t.Fatalf("saved %d model predictions, want all 3", len(savedPredictions))
+	}
+
+	analysisURL := fmt.Sprintf("%s/api/submissions/%d/ai-analysis", env.baseURL, submitted.Submission.ID)
+	response, body = postJSON(t, client, analysisURL, map[string]any{}, map[string]string{"X-CSRF-Token": csrf})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("Owen analysis status = %d (%s), want 200", response.StatusCode, body)
+	}
+	var firstAnalysis map[string]any
+	if err := json.Unmarshal(body, &firstAnalysis); err != nil {
+		t.Fatalf("decode first Owen result: %v", err)
+	}
+	if firstAnalysis["current_label"] != "runtime_error" || firstAnalysis["label_source"] != "owen" {
+		t.Fatalf("Owen did not replace the current label: %+v", firstAnalysis)
+	}
+
+	response, body = postJSON(t, client, analysisURL, map[string]any{}, map[string]string{"X-CSRF-Token": csrf})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("same-label Owen analysis status = %d (%s), want 200", response.StatusCode, body)
+	}
+	if err := json.Unmarshal(body, &firstAnalysis); err != nil {
+		t.Fatalf("decode same-label Owen result: %v", err)
+	}
+	if firstAnalysis["current_label"] != "runtime_error" || firstAnalysis["label_source"] != "owen" {
+		t.Fatalf("same-label Owen result changed the primary label: %+v", firstAnalysis)
+	}
+
+	response, body = postJSON(t, client, analysisURL, map[string]any{}, map[string]string{"X-CSRF-Token": csrf})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("invalid Owen analysis status = %d (%s), want 200", response.StatusCode, body)
+	}
+	if err := json.Unmarshal(body, &firstAnalysis); err != nil {
+		t.Fatalf("decode invalid Owen result: %v", err)
+	}
+	if firstAnalysis["analysis_status"] != "unknown" {
+		t.Fatalf("invalid Owen label status = %v, want unknown", firstAnalysis["analysis_status"])
+	}
+	response, body = postJSON(t, client, analysisURL, map[string]any{}, map[string]string{"X-CSRF-Token": csrf})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("Owen timeout fallback status = %d (%s), want 200", response.StatusCode, body)
+	}
+	if err := json.Unmarshal(body, &firstAnalysis); err != nil {
+		t.Fatalf("decode Owen timeout fallback: %v", err)
+	}
+	if firstAnalysis["current_label"] != "runtime_error" || firstAnalysis["label_source"] != "owen" {
+		t.Fatalf("Owen timeout discarded the last valid label: %+v", firstAnalysis)
+	}
+
+	userID := submitted.Submission.UserID
+	subRepo := repositories.NewSubmissionRepository(db)
+	compileStatus := "success"
+	analysisResult := `{"compiler":{"verdict":"Accepted"}}`
+	predictionJSON := string(submitted.Submission.ModelPredictions)
+	late, err := subRepo.UpdateResultWithLabels(
+		context.Background(), submitted.Submission.ID, userID, "completed",
+		&compileStatus, &analysisResult, nil, nil, &predictionJSON, "wrong_answer", "models",
+	)
+	if err != nil {
+		t.Fatalf("apply late model result: %v", err)
+	}
+	if late.CurrentLabel != "runtime_error" || late.LabelSource != "owen" {
+		t.Fatalf("late model result overwrote Owen: current=%q source=%q", late.CurrentLabel, late.LabelSource)
+	}
+	if late.OwenLabel != "runtime_error" {
+		t.Fatalf("persisted Owen label = %q, want runtime_error", late.OwenLabel)
+	}
+	if err := json.Unmarshal(late.ModelPredictions, &savedPredictions); err != nil {
+		t.Fatalf("decode model predictions after late update: %v", err)
+	}
+	if len(savedPredictions) != 3 {
+		t.Fatalf("late result discarded original model predictions: %+v", savedPredictions)
+	}
+
+	annotations, err := repositories.NewErrorAnnotationRepository(db).ListForSubmission(
+		context.Background(), submitted.Submission.ID, userID,
+	)
+	if err != nil {
+		t.Fatalf("list annotations: %v", err)
+	}
+	if len(annotations) != 1 || annotations[0].LabelID != "runtime_error" {
+		t.Fatalf("invalid Owen result changed annotations: %+v", annotations)
+	}
+
+	stats, err := subRepo.LabeledErrorStatsByUser(context.Background(), userID)
+	if err != nil {
+		t.Fatalf("load current-label stats: %v", err)
+	}
+	if stats.Counts["runtime_error"] != 1 || stats.Counts["wrong_answer"] != 0 ||
+		stats.TotalLabeledSubmissions != 1 {
+		t.Fatalf("stats counted replaced labels as separate results: %+v", stats)
+	}
+
+	otherClient, otherCSRF := registerAndLogin(t, env, "other_two_stage_user")
+	response, _ = postJSON(t, otherClient, analysisURL, map[string]any{}, map[string]string{"X-CSRF-Token": otherCSRF})
+	if response.StatusCode != http.StatusNotFound {
+		t.Fatalf("non-owner Owen analysis status = %d, want 404", response.StatusCode)
+	}
+
+	annotationRepo := repositories.NewErrorAnnotationRepository(db)
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for i := 0; i < cap(errCh); i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			label := "runtime_error"
+			if i%2 == 1 {
+				label = "wrong_answer"
+			}
+			report := fmt.Sprintf(
+				`{"classification_status":"classified","primary_label":%q}`,
+				label,
+			)
+			errCh <- annotationRepo.ApplyOwenResult(
+				context.Background(),
+				submitted.Submission.ID,
+				userID,
+				"completed",
+				"owen-test",
+				"v1",
+				label,
+				"",
+				"",
+				report,
+				[]models.ErrorAnnotation{{
+					LabelID:        label,
+					EvidenceSource: "compiler",
+					Reason:         "Concurrent integration test",
+				}},
+			)
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatalf("concurrent Owen update failed: %v", err)
+		}
+	}
+
+	concurrentSubmission, err := subRepo.GetByIDForUser(
+		context.Background(), submitted.Submission.ID, userID,
+	)
+	if err != nil {
+		t.Fatalf("load submission after concurrent Owen updates: %v", err)
+	}
+	concurrentAnnotations, err := annotationRepo.ListForSubmission(
+		context.Background(), submitted.Submission.ID, userID,
+	)
+	if err != nil {
+		t.Fatalf("load annotations after concurrent Owen updates: %v", err)
+	}
+	if len(concurrentAnnotations) != 1 || concurrentAnnotations[0].LabelID != concurrentSubmission.CurrentLabel {
+		t.Fatalf(
+			"concurrent Owen result is inconsistent: current=%q annotations=%+v",
+			concurrentSubmission.CurrentLabel,
+			concurrentAnnotations,
+		)
+	}
+	var concurrentReport map[string]any
+	if err := json.Unmarshal(concurrentSubmission.OwenResult, &concurrentReport); err != nil {
+		t.Fatalf("decode concurrent Owen report: %v", err)
+	}
+	if concurrentReport["primary_label"] != concurrentSubmission.CurrentLabel {
+		t.Fatalf(
+			"concurrent Owen report label %v does not match current label %q",
+			concurrentReport["primary_label"],
+			concurrentSubmission.CurrentLabel,
+		)
+	}
+}
+
+func TestOwenFallbackUsesRunnerVerdictForFiveFailureKinds(t *testing.T) {
+	cases := []struct {
+		name       string
+		code       string
+		verdict    string
+		compile    string
+		stderr     string
+		exitCode   int
+		stdout     string
+		expected   string
+		testStatus string
+		wantLabel  string
+	}{
+		{
+			name: "missing semicolon", code: "case_syntax; int main() { return 0 }",
+			verdict: "Compilation Error", compile: "compile_error",
+			stderr: "main.cpp:1: error: expected ';' before '}'", exitCode: 1,
+			wantLabel: "compile_error",
+		},
+		{
+			name: "undeclared identifier", code: "case_undeclared; int main() { return missing; }",
+			verdict: "Compilation Error", compile: "compile_error",
+			stderr: "main.cpp:1: error: 'missing' was not declared in this scope", exitCode: 1,
+			wantLabel: "compile_error",
+		},
+		{
+			name: "wrong answer", code: "case_wrong_answer; int main() { return 0; }",
+			verdict: "Wrong Answer", compile: "success",
+			stdout: "2\n", expected: "3\n", testStatus: "WRONG_ANSWER",
+			wantLabel: "wrong_answer",
+		},
+		{
+			name: "runtime error", code: "case_runtime; int main() { return 0; }",
+			compile: "success", exitCode: 139,
+			stderr: "program terminated with SIGSEGV", wantLabel: "runtime_error",
+		},
+		{
+			name: "time limit", code: "case_timeout; int main() { while (1) {} }",
+			verdict: "Time Limit Exceeded", compile: "success",
+			wantLabel: "time_limit_exceeded",
+		},
+	}
+
+	compiler := stubCompilerClient{fn: func(_ context.Context, req services.CompilerRequest) (services.CompilerResult, error) {
+		for _, testCase := range cases {
+			if !strings.Contains(req.Code, testCase.code[:strings.Index(testCase.code, ";")]) {
+				continue
+			}
+			result := services.CompilerResult{
+				CompileStatus:   testCase.compile,
+				Verdict:         testCase.verdict,
+				ExecutionStatus: testCase.verdict,
+				Stderr:          testCase.stderr,
+				ExitCode:        testCase.exitCode,
+				Stdout:          testCase.stdout,
+			}
+			if testCase.compile == "compile_error" && testCase.stderr != "" {
+				result.CompileDiagnostics = []string{testCase.stderr}
+			}
+			if testCase.testStatus != "" {
+				result.Tests = []services.CompilerTestCaseResult{{
+					Case: 1, Status: testCase.testStatus,
+					Stdout: testCase.stdout, ExpectedStdout: testCase.expected,
+				}}
+			}
+			return result, nil
+		}
+		return services.CompilerResult{}, fmt.Errorf("unexpected test program")
+	}}
+	ai := stubAIClient{fn: func(_ context.Context, req services.AIPredictRequest) (services.AIPredictResult, error) {
+		if req.Stage == "models" {
+			return services.AIPredictResult{
+				ModelPredictions: map[string]services.ModelPrediction{
+					"astnn":          {Available: false, Reason: "not loaded"},
+					"codebert":       {Available: false, Reason: "not loaded"},
+					"codeclassifier": {Available: false, Reason: "not loaded"},
+				},
+			}, nil
+		}
+		if req.Stage != "owen" {
+			return services.AIPredictResult{}, fmt.Errorf("unexpected AI stage %q", req.Stage)
+		}
+		if len(req.ModelPredictions) != 3 {
+			t.Errorf("Owen request received %d model predictions, want 3", len(req.ModelPredictions))
+		}
+		if req.SubmissionVerdict == "" {
+			t.Errorf("Owen request omitted the runner submission verdict")
+		}
+		if req.SubmissionVerdict == "Wrong Answer" &&
+			(req.Stdout != "2\n" || req.ExpectedStdout != "3\n" || req.OutputDiff == "") {
+			t.Errorf("Owen request lost output comparison evidence: %+v", req)
+		}
+		return services.AIPredictResult{
+			OwenRAG: map[string]any{
+				"analysis_status":        "unknown",
+				"classification_status":  "unknown",
+				"primary_label":          nil,
+				"primary_label_evidence": "",
+				"insufficient_evidence":  true,
+				"needs_review":           true,
+				"labels": []any{map[string]any{
+					"label_id": "UNKNOWN_OR_INSUFFICIENT_INFO",
+					"evidence": "LLM response lacked evidence",
+				}},
+			},
+		}, nil
+	}}
+	env, _ := setupCodeTestEnv(t, compiler, ai)
+	client, csrf := registerAndLogin(t, env, "runner_fallback_user")
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			response, body := postJSON(t, client, env.baseURL+"/api/code/submit", map[string]any{
+				"problem_id": "p00001",
+				"language":   "cpp",
+				"code":       testCase.code,
+			}, map[string]string{"X-CSRF-Token": csrf})
+			if response.StatusCode != http.StatusCreated {
+				t.Fatalf("submit status = %d (%s), want 201", response.StatusCode, body)
+			}
+			var submitted services.SubmitResponse
+			if err := json.Unmarshal(body, &submitted); err != nil {
+				t.Fatalf("decode submit: %v", err)
+			}
+
+			analysisURL := fmt.Sprintf("%s/api/submissions/%d/ai-analysis", env.baseURL, submitted.Submission.ID)
+			response, body = postJSON(t, client, analysisURL, map[string]any{}, map[string]string{"X-CSRF-Token": csrf})
+			if response.StatusCode != http.StatusOK {
+				t.Fatalf("AI Analysis status = %d (%s), want fallback response 200", response.StatusCode, body)
+			}
+			var result map[string]any
+			if err := json.Unmarshal(body, &result); err != nil {
+				t.Fatalf("decode analysis result: %v", err)
+			}
+			if result["current_label"] != testCase.wantLabel || result["label_source"] != "" {
+				t.Fatalf(
+					"fallback label = %v from %v, want %s from runner",
+					result["current_label"], result["label_source"], testCase.wantLabel,
+				)
+			}
+		})
+	}
+
+	userID := int64(0)
+	if err := env.db.QueryRow(`SELECT id FROM users WHERE username = ?`, "runner_fallback_user").Scan(&userID); err != nil {
+		t.Fatalf("get test user: %v", err)
+	}
+	stats, err := repositories.NewSubmissionRepository(env.db).LabeledErrorStatsByUser(context.Background(), userID)
+	if err != nil {
+		t.Fatalf("load fallback statistics: %v", err)
+	}
+	if stats.Counts["compile_error"] != 2 || stats.Counts["wrong_answer"] != 1 ||
+		stats.Counts["runtime_error"] != 1 || stats.Counts["time_limit_exceeded"] != 1 ||
+		stats.UnknownAnalyses != 0 {
+		t.Fatalf("runner fallback labels were lost or counted as unknown: %+v", stats)
+	}
+}
+
+func TestOwenCompileLabelDoesNotCreateDuplicateAnnotationCard(t *testing.T) {
+	compiler := stubCompilerClient{fn: func(_ context.Context, _ services.CompilerRequest) (services.CompilerResult, error) {
+		diagnostic := "main.cpp:1: error: expected ';' before '}'"
+		return services.CompilerResult{
+			CompileStatus:      "compile_error",
+			Verdict:            "Compilation Error",
+			CompileDiagnostics: []string{diagnostic},
+			Stderr:             diagnostic,
+			ExitCode:           1,
+		}, nil
+	}}
+	ai := stubAIClient{fn: func(_ context.Context, req services.AIPredictRequest) (services.AIPredictResult, error) {
+		if req.Stage == "models" {
+			return services.AIPredictResult{ModelPredictions: map[string]services.ModelPrediction{
+				"astnn": {}, "codebert": {}, "codeclassifier": {},
+			}}, nil
+		}
+		return services.AIPredictResult{
+			OwenRAG: map[string]any{
+				"analysis_status":        "classified",
+				"classification_status":  "classified",
+				"primary_label":          "SYNTAX_ERROR",
+				"primary_label_evidence": "The compiler reports a missing semicolon.",
+				"insufficient_evidence":  false,
+				"needs_review":           false,
+				"error_annotations": []any{map[string]any{
+					"label_id":        "SYNTAX_ERROR",
+					"line_start":      float64(1),
+					"line_end":        float64(1),
+					"evidence_source": "compiler_diagnostic",
+					"reason":          "The compiler diagnostic points to this line.",
+				}},
+			},
+		}, nil
+	}}
+	env, _ := setupCodeTestEnv(t, compiler, ai)
+	client, csrf := registerAndLogin(t, env, "compile_annotation_user")
+
+	response, body := postJSON(t, client, env.baseURL+"/api/code/submit", map[string]any{
+		"problem_id": "p00001",
+		"language":   "cpp",
+		"code":       "int main() { return 0 }",
+	}, map[string]string{"X-CSRF-Token": csrf})
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("submit status = %d (%s), want 201", response.StatusCode, body)
+	}
+	var submitted services.SubmitResponse
+	if err := json.Unmarshal(body, &submitted); err != nil {
+		t.Fatalf("decode submit: %v", err)
+	}
+
+	analysisURL := fmt.Sprintf("%s/api/submissions/%d/ai-analysis", env.baseURL, submitted.Submission.ID)
+	response, body = postJSON(t, client, analysisURL, map[string]any{}, map[string]string{"X-CSRF-Token": csrf})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("AI Analysis status = %d (%s), want 200", response.StatusCode, body)
+	}
+	var analysis map[string]any
+	if err := json.Unmarshal(body, &analysis); err != nil {
+		t.Fatalf("decode analysis: %v", err)
+	}
+	if analysis["current_label"] != "compile_error" || analysis["label_source"] != "owen" {
+		t.Fatalf("Owen compile label not persisted: %+v", analysis)
+	}
+	annotations, ok := analysis["error_annotations"].([]any)
+	if ok && len(annotations) != 0 {
+		t.Fatalf("compile error produced duplicate annotation cards: %+v", analysis["error_annotations"])
+	}
+}
+
 func TestSubmitCompileErrorAIServiceFailureTimeoutAndDBError(t *testing.T) {
 	// Case A: Compile Error -> submission is saved with compile_status='compile_error'
 	compileErrComp := stubCompilerClient{
@@ -358,7 +853,7 @@ func TestSubmitCompileErrorAIServiceFailureTimeoutAndDBError(t *testing.T) {
 		t.Fatalf("expected compile_error status persisted, got %+v", respA.Submission)
 	}
 
-	// Case B: Submit must NOT invoke AI Service even if AI is failing
+	// Case B: Model-labeling failure must not fail the compiler submission.
 	aiCalled := false
 	failingAI := stubAIClient{
 		fn: func(ctx context.Context, req services.AIPredictRequest) (services.AIPredictResult, error) {
@@ -377,13 +872,13 @@ func TestSubmitCompileErrorAIServiceFailureTimeoutAndDBError(t *testing.T) {
 	if r.StatusCode != http.StatusCreated {
 		t.Fatalf("expected 201 on submit, got %d (%s)", r.StatusCode, string(b))
 	}
-	if aiCalled {
-		t.Fatalf("Submit must NOT automatically call AI service")
+	if !aiCalled {
+		t.Fatalf("Submit must run the initial model-labeling stage")
 	}
 	var respB services.SubmitResponse
 	_ = json.Unmarshal(b, &respB)
-	if respB.Submission.Status != "completed" || respB.Analysis.ServiceStatus.AI != "skipped" {
-		t.Fatalf("expected completed + ai=skipped, got sub=%s ai=%s", respB.Submission.Status, respB.Analysis.ServiceStatus.AI)
+	if respB.Submission.Status != "completed" || respB.Analysis.ServiceStatus.AI != "unavailable" {
+		t.Fatalf("expected completed submission + unavailable model status, got sub=%s ai=%s", respB.Submission.Status, respB.Analysis.ServiceStatus.AI)
 	}
 	var countB int
 	_ = dbB.QueryRow(`SELECT COUNT(1) FROM submissions`).Scan(&countB)

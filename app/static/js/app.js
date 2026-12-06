@@ -21,6 +21,7 @@
       aiReport: null,
       aiFeedback: "",
       aiError: "",
+      aiErrorKey: "",
       aiCache: {},
       user: null,
       csrfToken: "",
@@ -34,6 +35,11 @@
       drawerSort: "id_asc",
       drawerPage: 1,
       drawerPageSize: 50,
+      errorLabelSettings: {
+        show_error_labels: true,
+        only_with_line_evidence: false,
+      },
+      labeledErrorStats: null,
     };
 
     // Clean default C++ starter template (C++ only)
@@ -157,7 +163,8 @@ int main() {
             ? detail.test_cases.slice(0, 3)
             : detail.test_cases;
           state.cases = displayCases.map((c, i) => ({
-            name: c.name || `Case ${i + 1}`,
+            name: c.name || window.i18n.t("testcase.customCaseName", { n: i + 1 }),
+            generatedName: !c.name,
             stdin: c.stdin || "",
             expected_stdout: c.expected_stdout || "",
           }));
@@ -177,6 +184,7 @@ int main() {
         state.aiReport = null;
         state.aiFeedback = "";
         state.aiError = "";
+        state.aiErrorKey = "";
         aiBadgeContainer.innerHTML = "";
 
         renderLeftPane();
@@ -248,7 +256,7 @@ int main() {
       let pillsHtml = state.cases
         .map((c, i) => `
           <button class="case-pill ${i === state.activeCaseIndex ? "active" : ""}" data-case-index="${i}">
-            ${escapeHtml(c.name)}
+            ${escapeHtml(c.generatedName ? t("testcase.customCaseName", { n: i + 1 }) : c.name)}
           </button>
         `)
         .join("");
@@ -293,7 +301,8 @@ int main() {
       document.getElementById("btnAddCase").addEventListener("click", () => {
         saveCurrentCaseInputs();
         state.cases.push({
-          name: `Case ${state.cases.length + 1}`,
+          name: window.i18n.t("testcase.customCaseName", { n: state.cases.length + 1 }),
+          generatedName: true,
           stdin: "",
           expected_stdout: "",
         });
@@ -353,6 +362,9 @@ int main() {
       } else if (verdict === "Time Limit Exceeded") {
         toneClass = "tle";
         verdictColor = "var(--yellow)";
+      } else if (verdict === "Presentation Error") {
+        toneClass = "tle";
+        verdictColor = "var(--yellow)";
       } else if (verdict === "Compilation Error" || verdict === "Runtime Error") {
         toneClass = "error";
       }
@@ -400,7 +412,7 @@ int main() {
       consoleBody.innerHTML = `
         <div class="result-card ${toneClass}">
           <div class="result-header">
-            <span class="result-verdict" style="color: ${verdictColor};">${escapeHtml(verdict)}</span>
+            <span class="result-verdict" style="color: ${verdictColor};">${escapeHtml(localizedStatus(verdict))}</span>
             <span class="result-meta">${escapeHtml(t("result.execTime", { ms: res.duration_ms ?? 0 }))} ${summaryHtml}</span>
           </div>
           ${diffHtml}
@@ -432,7 +444,7 @@ int main() {
       if (isAccepted) {
         return `
           <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px; padding-bottom:8px; border-bottom:1px solid #2b2b2b;">
-            <span class="status-pill ok">Accepted</span>
+            <span class="status-pill ok">${escapeHtml(window.i18n.t("verdict.accepted"))}</span>
             ${activeBadge}
             <div style="margin-left:auto; display:flex; gap:6px; flex-wrap:wrap;">
               <button class="btn" id="btnAiPotentialIssues" style="height:28px; font-size:12px;" ${state.aiLoading ? "disabled" : ""}>${escapeHtml(t("ai.modePotential"))}</button>
@@ -486,8 +498,8 @@ int main() {
         ? issues.map((it) => `
             <div class="stat-box" style="margin-top:8px; font-size:12.5px;">
               <div style="display:flex; justify-content:space-between; align-items:center;">
-                <strong>${escapeHtml(it.title || it.category || "Potential Issue")}</strong>
-                <span class="status-pill warn">${escapeHtml(it.risk_level || "medium")}</span>
+                <strong>${escapeHtml(it.title || it.category || t("ai.potIssueDefault"))}</strong>
+                <span class="status-pill warn">${escapeHtml(localizedRiskLevel(it.risk_level || "medium"))}</span>
               </div>
               <div style="margin-top:4px;"><strong>${escapeHtml(t("ai.potTrigger"))}</strong> <code>${escapeHtml(it.trigger_case || "—")}</code></div>
               <div style="margin-top:4px;"><strong>${escapeHtml(t("ai.evidence"))}</strong> ${escapeHtml(it.explanation || "—")}</div>
@@ -503,18 +515,21 @@ int main() {
 
     function renderAITab() {
       const t = window.i18n.t;
-      const headerHtml = renderAiModeHeader();
+      const isErrorAnalysisReport = state.aiReport
+        && (state.aiMode === "error_analysis" || state.aiReport.analysis_mode === "error_analysis" || Array.isArray(state.aiReport.labels));
+      const headerHtml = isErrorAnalysisReport ? "" : renderAiModeHeader();
       if (state.aiLoading) {
         consoleBody.innerHTML = `
-          <div class="ai-card">
-            ${headerHtml}
-            <div class="ai-header-bar">
-              <div class="spinner"></div>
-              <span class="ai-header-title">${escapeHtml(t("ai.analyzing"))}</span>
+          <div class="ai-review">
+            <div class="ai-review-header">
+              <div>
+                <div class="ai-review-title"><span aria-hidden="true">✦</span> ${escapeHtml(t("ai.reviewTitle"))}</div>
+                <div class="ai-review-subtitle">Owen + RAG</div>
+                <div class="ai-review-disclaimer">${escapeHtml(t("ai.unverifiedNotice"))}</div>
+              </div>
+              <span class="status-pill warn">${escapeHtml(t("ai.reviewProcessing"))}</span>
             </div>
-            <div class="skeleton-bar" style="width: 85%;"></div>
-            <div class="skeleton-bar" style="width: 95%;"></div>
-            <div class="skeleton-bar" style="width: 70%;"></div>
+            <div class="ai-review-empty ai-review-loading"><span class="spinner"></span>${escapeHtml(t("ai.analyzing"))}</div>
           </div>
         `;
         bindAiModeButtons();
@@ -522,14 +537,23 @@ int main() {
       }
 
       if (state.aiError) {
+        const aiErrorText = state.aiErrorKey
+          ? t(state.aiErrorKey)
+          : `${t("ai.errorTitle")} ${window.i18n.translateBackendError(state.aiError)}`;
         consoleBody.innerHTML = `
-          <div class="ai-card" style="border-left: 3px solid var(--red);">
-            ${headerHtml}
-            <div class="ai-header-bar">
-              <span class="ai-header-title" style="color: var(--red);">${escapeHtml(t("ai.errorTitle"))}</span>
-              <button class="btn btn-run" id="btnRetryAI" style="margin-left: auto; height: 26px; font-size: 11px;">${escapeHtml(t("ai.rerun"))}</button>
+          <div class="ai-review">
+            <div class="ai-review-header">
+              <div>
+                <div class="ai-review-title"><span aria-hidden="true">✦</span> ${escapeHtml(t("ai.reviewTitle"))}</div>
+                <div class="ai-review-subtitle">Owen + RAG</div>
+                <div class="ai-review-disclaimer">${escapeHtml(t("ai.unverifiedNotice"))}</div>
+              </div>
+              <span class="status-pill">${escapeHtml(t("ai.errorTitle"))}</span>
             </div>
-            <p style="color: #ff9999; margin-bottom: 8px;">${escapeHtml(state.aiError)}</p>
+            <div class="ai-review-empty ai-review-error">
+              <div>${escapeHtml(aiErrorText)}</div>
+              <button class="btn btn-run" id="btnRetryAI" style="margin-top:10px; height:28px; font-size:11px;">${escapeHtml(t("ai.rerun"))}</button>
+            </div>
           </div>
         `;
         bindAiModeButtons();
@@ -544,8 +568,20 @@ int main() {
           bodyHtml = renderOptimizationReportHtml(rep);
         } else if (rep.analysis_mode === "potential_issues") {
           bodyHtml = renderPotentialIssuesReportHtml(rep);
+        } else if (state.aiMode === "error_analysis" || rep.analysis_mode === "error_analysis" || Array.isArray(rep.labels)) {
+          bodyHtml = renderOwenRagReportHtml(rep);
+        } else if (Array.isArray(rep.error_annotations)) {
+          bodyHtml = `
+            <div style="font-size:13px; margin-bottom:8px;"><strong>${escapeHtml(t("ai.overallAssessment"))}</strong> ${escapeHtml(rep.overall_assessment || "—")}</div>
+            ${renderErrorAnnotationsHtml(rep.error_annotations, false)}
+          `;
         } else {
           bodyHtml = renderOwenRagReportHtml(rep);
+        }
+        if (state.aiMode === "error_analysis" || rep.analysis_mode === "error_analysis" || Array.isArray(rep.labels)) {
+          consoleBody.innerHTML = bodyHtml;
+          bindAiModeButtons();
+          return;
         }
         consoleBody.innerHTML = `
           <div class="ai-card">
@@ -559,11 +595,17 @@ int main() {
       }
 
       consoleBody.innerHTML = `
-        <div class="ai-card" style="padding: 16px;">
+        <div class="ai-review">
+          <div class="ai-review-header">
+            <div>
+              <div class="ai-review-title"><span aria-hidden="true">✦</span> ${escapeHtml(t("ai.reviewTitle"))}</div>
+              <div class="ai-review-subtitle">Owen + RAG</div>
+              <div class="ai-review-disclaimer">${escapeHtml(t("ai.unverifiedNotice"))}</div>
+            </div>
+            <span class="status-pill">${escapeHtml(t("ai.reviewNotRun"))}</span>
+          </div>
           ${headerHtml}
-          <p style="color: var(--text-muted); text-align: center; margin-top: 8px;">
-            ${t("ai.emptyPrompt")}
-          </p>
+          <div class="ai-review-empty">${t("ai.emptyPrompt")}</div>
         </div>
       `;
       bindAiModeButtons();
@@ -621,7 +663,7 @@ int main() {
           });
           if (res.status === 401) return;
           const data = await res.json().catch(() => ({}));
-          if (!res.ok) throw new Error(data.error || `Execution error: HTTP ${res.status}`);
+          if (!res.ok) throw new Error(data.error || window.i18n.t("common.executionError", { status: res.status }));
 
           state.lastSubmissionAnalysis = null;
           state.lastRunResult = {
@@ -653,7 +695,7 @@ int main() {
           });
           if (res.status === 401) return;
           const data = await res.json().catch(() => ({}));
-          if (!res.ok) throw new Error(data.error || `Submit error: HTTP ${res.status}`);
+          if (!res.ok) throw new Error(data.error || window.i18n.t("common.submissionError", { status: res.status }));
 
           const comp = data.compiler || {};
           const analysis = data.analysis || {};
@@ -699,7 +741,8 @@ int main() {
 
       const codeText = codeEditor.value || "";
       if (!codeText.trim()) {
-        state.aiError = t("ai.needCode");
+        state.aiError = "ai.needCode";
+        state.aiErrorKey = "ai.needCode";
         switchConsoleTab("ai");
         return;
       }
@@ -713,6 +756,7 @@ int main() {
 
       state.aiMode = mode;
       state.aiError = "";
+      state.aiErrorKey = "";
 
       if (!forceRefresh && state.aiCache[cacheKey]) {
         state.aiReport = state.aiCache[cacheKey];
@@ -742,21 +786,48 @@ int main() {
           output_language: lang,
         };
 
-        const res = await fetch(`${API_BASE}/api/analysis/owen-rag`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        });
-
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
+        let data;
+        if (/^\d+$/.test(String(subId))) {
+          const res = await authFetch(`/api/submissions/${subId}/ai-analysis`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: "{}",
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          data = await res.json();
+        } else {
+          const res = await fetch(`${API_BASE}/api/analysis/owen-rag`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          data = await res.json();
+        }
         if (data.analysis_status === "error" || data.error) {
           throw new Error(data.error || data.overall_assessment || t("ai.unavailable"));
         }
-        state.aiReport = data;
-        state.aiCache[cacheKey] = data;
+        if (/^\d+$/.test(String(subId)) && data.owen_rag && typeof data.owen_rag === "object") {
+          state.aiReport = {
+            ...data.owen_rag,
+            error_annotations: data.error_annotations,
+            current_label: data.current_label,
+            label_source: data.label_source,
+          };
+        } else if (/^\d+$/.test(String(subId)) && Array.isArray(data.error_annotations)) {
+          state.aiReport = {
+            analysis_status: data.analysis_status,
+            error_annotations: data.error_annotations,
+            overall_assessment: t("ai.savedStandardLabelResult"),
+            overall_assessment_key: "ai.savedStandardLabelResult",
+          };
+        } else {
+          state.aiReport = data;
+        }
+        state.aiCache[cacheKey] = state.aiReport;
       } catch (err) {
-        state.aiError = `${t("ai.errorTitle")} ${window.i18n.translateBackendError(err.message)}`;
+        state.aiError = err.message;
+        state.aiErrorKey = "";
       } finally {
         state.aiLoading = false;
         if (aiBtn) aiBtn.disabled = false;
@@ -1179,7 +1250,7 @@ int main() {
         if (window.location.hash.startsWith("#account") || window.location.hash.startsWith("#submission/")) {
           window.location.hash = "#ide";
         }
-        openAuthModal("login", "Your session expired. Please log in again.");
+        openAuthModal("login", window.i18n.t("error.UNAUTHORIZED"));
       }
       return res;
     }
@@ -1287,6 +1358,61 @@ int main() {
       return "warn";
     }
 
+    function localizedStatus(status) {
+      const raw = String(status || "").trim();
+      const normalized = raw.toLowerCase().replace(/[\s-]+/g, "_");
+      const keys = {
+        accepted: "verdict.accepted",
+        wrong_answer: "verdict.wrongAnswer",
+        presentation_error: "verdict.presentationError",
+        runtime_error: "verdict.runtimeError",
+        time_limit_exceeded: "verdict.timeLimitExceeded",
+        memory_limit_exceeded: "verdict.memoryLimitExceeded",
+        output_limit_exceeded: "verdict.outputLimitExceeded",
+        compilation_error: "verdict.compilationError",
+        compile_error: "verdict.compileErrorStatus",
+        partial_error: "verdict.partialError",
+        partial: "verdict.partialError",
+        empty_output: "verdict.emptyOutput",
+        success: "verdict.success",
+        unknown: "verdict.unknown",
+        completed: "verdict.completed",
+        failed: "verdict.failed",
+        processing: "verdict.processing",
+        ready: "admin.statusReady",
+        indexing: "admin.statusIndexing",
+        indexed: "admin.statusIndexed",
+        error: "error.UNKNOWN",
+        pending_review: "verdict.pendingReview",
+        verified: "verdict.verified",
+        uncertain: "verdict.uncertain",
+        rejected: "verdict.rejected",
+      };
+      return keys[normalized] ? window.i18n.t(keys[normalized]) : (raw || window.i18n.t("verdict.unknown"));
+    }
+
+    function localizedRiskLevel(level) {
+      const key = {
+        low: "ai.riskLow",
+        medium: "ai.riskMedium",
+        high: "ai.riskHigh",
+      }[String(level || "").trim().toLowerCase()];
+      return key ? window.i18n.t(key) : level;
+    }
+
+    function localizedTaxonomyGroup(group) {
+      const key = {
+        "logic & algorithm": "admin.groupLogic",
+        "memory & runtime": "admin.groupMemory",
+        "variables & types": "admin.groupVariables",
+        "input / output": "admin.groupIO",
+        "syntax & compilation": "admin.groupSyntax",
+        "design & structure": "admin.groupDesign",
+        special: "admin.groupSpecial",
+      }[String(group || "").trim().toLowerCase()];
+      return key ? window.i18n.t(key) : group;
+    }
+
     function extractSubmissionVerdict(sub) {
       let analysis = {};
       if (sub && sub.analysis_result) {
@@ -1304,6 +1430,81 @@ int main() {
       return sub?.status || "Unknown";
     }
 
+    function renderLabeledErrorStats() {
+      const card = document.getElementById("labeledErrorStatsCard");
+      const grid = document.getElementById("labeledErrorStatsGrid");
+      const empty = document.getElementById("labeledErrorStatsEmpty");
+      if (!card || !grid || !empty) return;
+
+      card.style.display = state.errorLabelSettings.show_error_labels === false ? "none" : "block";
+      if (card.style.display === "none") return;
+
+      const definitions = [
+        ["compile_error", "verdict.compilationError", "var(--red)"],
+        ["memory_limit_exceeded", "account.statMemoryLimitExceeded", "var(--purple, #bc8cff)"],
+        ["output_limit_exceeded", "account.statOutputLimitExceeded", "var(--blue, #58a6ff)"],
+        ["presentation_error", "account.statPresentationError", "var(--yellow, #d29922)"],
+        ["runtime_error", "account.statRuntimeError", "var(--red)"],
+        ["time_limit_exceeded", "account.statTimeLimitExceeded", "var(--yellow, #d29922)"],
+        ["wrong_answer", "account.statWrongAnswer", "var(--accent)"],
+      ];
+      const stats = state.labeledErrorStats;
+      const counts = stats && stats.counts && typeof stats.counts === "object" ? stats.counts : {};
+      const percentages = stats && stats.percentages && typeof stats.percentages === "object" ? stats.percentages : {};
+      const total = stats && Number.isFinite(Number(stats.total_labeled_submissions))
+        ? Number(stats.total_labeled_submissions)
+        : (Number(stats?.total_annotations) || 0);
+      const unknownAnalyses = Number.isInteger(stats?.unknown_analysis_count)
+        ? stats.unknown_analysis_count
+        : 0;
+      const distributionTotal = Number.isInteger(stats?.distribution_total)
+        ? stats.distribution_total
+        : total + unknownAnalyses;
+
+      empty.style.display = distributionTotal > 0 ? "none" : "block";
+      grid.style.display = "grid";
+      grid.innerHTML = definitions.map(([labelId, labelKey, color]) => {
+        const count = Number.isInteger(counts[labelId]) ? counts[labelId] : 0;
+        const percentage = distributionTotal > 0 && Number.isFinite(Number(percentages[labelId]))
+          ? Number(percentages[labelId]).toFixed(1)
+          : "0";
+        return `
+          <div class="stat-box">
+            <div class="stat-label" style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+              <span>${escapeHtml(window.i18n.t(labelKey))}</span>
+              <span class="status-pill warn" style="font-size:11px;">${escapeHtml(percentage)}%</span>
+            </div>
+            <div class="stat-val" style="color:${color};">${window.i18n.formatNumber(count)}</div>
+          </div>
+        `;
+      }).join("") + `
+        <div class="stat-box">
+          <div class="stat-label" style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+            <span>${escapeHtml(window.i18n.t("account.statUnknownOther"))}</span>
+            <span class="status-pill warn" style="font-size:11px;">${distributionTotal > 0 && Number.isFinite(Number(percentages.unknown_other)) ? Number(percentages.unknown_other).toFixed(1) : "0"}%</span>
+          </div>
+          <div class="stat-val" style="color:var(--text-muted);">${window.i18n.formatNumber(unknownAnalyses)}</div>
+        </div>
+      `;
+    }
+
+    async function loadLabeledErrorStats() {
+      if (!state.user) {
+        state.labeledErrorStats = null;
+        renderLabeledErrorStats();
+        return;
+      }
+      try {
+        const res = await authFetch("/api/submissions/labeled-error-stats");
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        state.labeledErrorStats = data && typeof data === "object" ? data : null;
+      } catch (_) {
+        state.labeledErrorStats = null;
+      }
+      renderLabeledErrorStats();
+    }
+
     async function loadAccountPage() {
       const t = window.i18n.t;
       if (!state.user) {
@@ -1316,6 +1517,39 @@ int main() {
       document.getElementById("acctEmail").textContent = state.user.email || t("common.none");
       document.getElementById("acctCreatedAt").textContent = formatDateTime(state.user.created_at);
 
+      const showToggle = document.getElementById("toggleShowErrorLabels");
+      const onlyToggle = document.getElementById("toggleOnlyLineEvidence");
+      try {
+        const settingsRes = await authFetch("/api/account/error-label-settings");
+        if (settingsRes.ok) {
+          const settings = await settingsRes.json();
+          state.errorLabelSettings = settings;
+          if (showToggle) showToggle.checked = settings.show_error_labels !== false;
+          if (onlyToggle) onlyToggle.checked = settings.only_with_line_evidence === true;
+        }
+      } catch (_) {}
+      renderLabeledErrorStats();
+
+      const saveErrorLabelSettings = async () => {
+        if (!showToggle || !onlyToggle) return;
+        const settings = {
+          show_error_labels: showToggle.checked,
+          only_with_line_evidence: onlyToggle.checked,
+        };
+        state.errorLabelSettings = settings;
+        renderLabeledErrorStats();
+        try {
+          localStorage.setItem("errorLabelSettings", JSON.stringify(settings));
+          await authFetch("/api/account/error-label-settings", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(settings),
+          });
+        } catch (_) {}
+      };
+      showToggle?.addEventListener("change", saveErrorLabelSettings);
+      onlyToggle?.addEventListener("change", saveErrorLabelSettings);
+
       try {
         const statsRes = await authFetch("/api/submissions/stats");
         if (statsRes.ok) {
@@ -1327,6 +1561,7 @@ int main() {
         }
       } catch (_) {}
 
+      await loadLabeledErrorStats();
       await loadSubmissionHistory();
       await initAdminSection();
     }
@@ -1388,14 +1623,22 @@ int main() {
 
       tbody.innerHTML = items.map((s) => {
         const verdict = extractSubmissionVerdict(s);
-        const compileAndPipe = `${s.compile_status || "—"} (${s.status || "—"})`;
+        const compileAndPipe = `${localizedStatus(s.compile_status || "—")} (${localizedStatus(s.status || "—")})`;
+        const labelSource = s.label_source === "owen"
+          ? t("detail.labelSourceOwen")
+          : s.label_source === "models"
+            ? t("detail.labelSourceModels")
+            : "";
+        const currentLabel = s.current_label
+          ? `<div class="ai-review-meta">${escapeHtml(t("detail.currentLabel"))}: ${escapeHtml(localizedStatus(s.current_label))}${labelSource ? ` · ${escapeHtml(labelSource)}` : ""}</div>`
+          : "";
         return `
           <tr>
             <td>#${s.id}</td>
             <td><span class="prob-id-badge">${escapeHtml(s.problem_id || "")}</span></td>
             <td>${escapeHtml(formatDateTime(s.created_at))}</td>
-            <td><span class="status-pill ${statusPillClass(verdict)}">${escapeHtml(verdict)}</span></td>
-            <td style="font-size: 12px; color: var(--text-secondary);">${escapeHtml(compileAndPipe)}</td>
+            <td><span class="status-pill ${statusPillClass(verdict)}">${escapeHtml(localizedStatus(verdict))}</span></td>
+            <td style="font-size: 12px; color: var(--text-secondary);">${escapeHtml(compileAndPipe)}${currentLabel}</td>
             <td><button class="btn" onclick="window.location.hash='#submission/${s.id}'" style="height: 28px; font-size: 12px;">${escapeHtml(t("common.view"))}</button></td>
           </tr>
         `;
@@ -1408,55 +1651,349 @@ int main() {
       if (!report || typeof report !== "object") {
         return `<div style="color: var(--text-muted); font-size: 13px;">${escapeHtml(t("detail.noOwenData"))}</div>`;
       }
-      const labels = Array.isArray(report.labels) ? report.labels : [];
-      const certaintyLabel = {
-        confirmed_by_owen: { text: t("ai.confirmedErrors"), cls: "warn" },
-        probable_error: { text: t("ai.probableErrors"), cls: "warn" },
-        potential_issue: { text: t("ai.potentialIssues"), cls: "ok" },
-        insufficient_evidence: { text: t("ai.insufficientEvidence"), cls: "" },
-      };
+      const currentLabel = report.current_label || "";
+      const labels = deduplicateOwenLabels(Array.isArray(report.labels) ? report.labels : [])
+        .filter((label) => !(currentLabel && label.label_id === "UNKNOWN_OR_INSUFFICIENT_INFO"));
+      const annotations = Array.isArray(report.error_annotations) ? report.error_annotations : [];
+      const matchedAnnotationIndexes = new Set();
+      const stateText = !currentLabel && report.analysis_status === "error"
+        ? t("ai.errorTitle")
+        : !currentLabel && report.analysis_status === "unknown"
+          ? t("ai.insufficientEvidence")
+          : t("ai.reviewCompleted");
+      const verifiedCount = labels.filter((label) =>
+        label.is_verified_ground_truth === true || label.verification_status === "VERIFIED"
+      ).length;
+      const groups = [...new Set(labels.map((label) => label.group_name).filter(Boolean))];
+      const statusClass = !currentLabel && report.analysis_status === "error" ? "err" : "ok";
+      const primaryLabel = currentLabel || report.primary_label || "";
+      const primaryLabelName = primaryLabel ? localizedStatus(primaryLabel) : "";
+      const primaryLabelSource = report.label_source === "models"
+        ? t("detail.labelSourceModels")
+        : report.label_source === ""
+          ? t("detail.labelSourceRunner")
+        : report.label_source === "owen" || report.primary_label
+          ? t("detail.labelSourceOwen")
+          : "";
+      const primaryLabelHtml = primaryLabel
+        ? `<div class="ai-review-meta" style="margin-top:8px;"><strong>${escapeHtml(t("detail.currentLabel"))}:</strong> <span class="status-pill">${escapeHtml(primaryLabelName)}</span>${primaryLabelSource ? ` <span class="ai-review-meta">(${escapeHtml(primaryLabelSource)})</span>` : ""}${report.primary_label_evidence && (!report.current_label || report.current_label === report.primary_label) ? `<div>${escapeHtml(report.primary_label_evidence)}</div>` : ""}</div>`
+        : "";
+      const groupTags = groups.map((group) => `
+        <span class="ai-review-tag">${escapeHtml(localizedTaxonomyGroup(group))}</span>
+      `).join("");
 
-      const labelsHtml = labels.length
-        ? labels.map((lbl) => {
-            const cInfo = certaintyLabel[lbl.certainty_level] || { text: lbl.certainty_level || t("common.unknown"), cls: "warn" };
-            const linesStr = Array.isArray(lbl.suspected_lines) && lbl.suspected_lines.length
-              ? `${t("ai.lines")}: ${lbl.suspected_lines.join(", ")}`
-              : `${t("ai.lines")}: N/A`;
-            const refs = Array.isArray(lbl.rag_references) ? lbl.rag_references : [];
-            const refsHtml = refs.length
-              ? `<div style="margin-top:6px; padding:6px 8px; background:#141414; border-radius:4px; font-size:12px;">
-                  <strong>${escapeHtml(t("ai.ragDocs"))} (${escapeHtml(lbl.label_id)})</strong>
-                  <ul style="margin:4px 0 0 16px;">
-                    ${refs.map((r) => `<li><code>${escapeHtml(r.filename)}</code> (score ${r.score}): ${escapeHtml(String(r.content || "").slice(0, 180))}...</li>`).join("")}
-                  </ul>
-                </div>`
-              : "";
-            const displayName = lang === "en" ? (lbl.name_en || lbl.name_vi || lbl.label_id) : (lbl.name_vi || lbl.name_en || lbl.label_id);
-            return `
-              <div class="stat-box" style="margin-bottom: 10px;">
-                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
-                  <strong>${escapeHtml(displayName)} (<code>${escapeHtml(lbl.label_id)}</code>)</strong>
-                  <div style="display:flex; gap:6px; align-items:center;">
-                    <span class="status-pill ${cInfo.cls}">${escapeHtml(cInfo.text)}</span>
-                    <span style="font-size:12px; color:var(--text-muted);">${escapeHtml(linesStr)}</span>
-                  </div>
-                </div>
-                <div style="margin-top:6px; font-size:12.5px;"><strong>${escapeHtml(t("ai.evidence"))}</strong> ${escapeHtml(lbl.evidence || "—")}</div>
-                <div style="margin-top:4px; font-size:12.5px;"><strong>${escapeHtml(t("ai.overallAssessment"))}</strong> ${escapeHtml(lbl.explanation || "—")}</div>
-                <div style="margin-top:4px; font-size:12.5px; color:var(--green);"><strong>${escapeHtml(t("ai.suggestedFix"))}</strong> ${escapeHtml(lbl.suggested_fix || "—")}</div>
-                ${refsHtml}
+      const labelsHtml = labels.map((label) => {
+        const labelLines = Array.isArray(label.suspected_lines) ? label.suspected_lines : [];
+        const matchingAnnotations = annotations.filter((annotation, index) => {
+          const start = Number(annotation.line_start);
+          const end = Number(annotation.line_end);
+          const matchesLine = Number.isFinite(start) && Number.isFinite(end)
+            && labelLines.some((line) => line >= start && line <= end);
+          if (matchesLine) matchedAnnotationIndexes.add(index);
+          return matchesLine;
+        });
+        const annotationDetails = matchingAnnotations.map((annotation) => `
+          <div class="ai-review-meta">
+            ${escapeHtml(t("ai.savedAnnotation"))} (${escapeHtml(annotation.label_id || "")}): ${escapeHtml(annotation.reason || "—")}
+          </div>
+        `).join("");
+        const isCompilerConfirmed = label.evidence_source === "compiler_diagnostic";
+        const isVerified = label.is_verified_ground_truth === true || label.verification_status === "VERIFIED";
+        const certaintyText = isVerified
+          ? t("ai.reviewVerified")
+          : isCompilerConfirmed
+            ? t("ai.confirmedByCompiler")
+            : label.certainty_level === "potential_issue"
+              ? t("ai.reviewPotentialUnverified")
+              : t("ai.reviewUnverified");
+        const certaintyClass = isVerified ? "ok" : isCompilerConfirmed ? "" : "warn";
+        const displayName = lang === "en"
+          ? (label.name_en || label.name_vi || label.label_id)
+          : (label.name_vi || label.name_en || label.label_id);
+        const linesText = labelLines.length
+          ? `${t("ai.reviewLine")} ${labelLines.join(", ")}`
+          : "";
+        const sourceText = isCompilerConfirmed
+          ? t("ai.reviewEvidenceSourceCompiler")
+          : t("ai.reviewEvidenceSourceOwen");
+        const evidence = String(label.evidence || "").trim();
+        const evidenceHtml = evidence.length > 320
+          ? `<pre class="ai-review-evidence-preview">${escapeHtml(evidence.slice(0, 320))}…</pre>
+             <details class="ai-review-evidence-details">
+               <summary>${escapeHtml(t("ai.reviewShowFull"))}</summary>
+               <pre class="ai-review-evidence">${escapeHtml(evidence)}</pre>
+             </details>`
+          : `<pre class="ai-review-evidence">${escapeHtml(evidence || "—")}</pre>`;
+        const severity = label.severity
+          ? `<span class="ai-review-tag">${escapeHtml(t("ai.reviewSeverity"))}: ${escapeHtml(localizedRiskLevel(label.severity))}</span>`
+          : "";
+        const issueClass = isVerified ? "is-verified" : isCompilerConfirmed ? "is-compiler" : "";
+        return `
+          <article class="ai-review-issue ${issueClass}">
+            <header class="ai-review-issue-header">
+              <div class="ai-review-issue-title">
+                ${escapeHtml(displayName || label.label_id || t("common.unknown"))}
+                <span class="ai-review-code">${escapeHtml(label.label_id || "")}</span>
               </div>
-            `;
-          }).join("")
-        : `<div style="color: var(--text-muted);">${escapeHtml(t("ai.noLabels"))}</div>`;
+              <div class="ai-review-issue-meta">
+                <span class="status-pill ${certaintyClass}">${escapeHtml(certaintyText)}</span>
+                ${severity}
+                ${linesText ? `<span class="ai-review-tag">${escapeHtml(linesText)}</span>` : ""}
+              </div>
+            </header>
+            <section class="ai-review-section">
+              <div class="ai-review-section-title">${escapeHtml(t("ai.evidence"))} <span class="ai-review-source">${escapeHtml(sourceText)}</span></div>
+              ${evidenceHtml}
+            </section>
+            <section class="ai-review-section">
+              <div class="ai-review-section-title">${escapeHtml(t("ai.reviewDetails"))}</div>
+              <div class="ai-review-explanation">${formatAiInlineText(label.explanation)}</div>
+              ${annotationDetails}
+            </section>
+            ${label.suggested_fix ? `
+              <section class="ai-review-section">
+                <div class="ai-review-section-title">${escapeHtml(t("ai.suggestedFix"))}</div>
+                <div class="ai-review-fix">${formatAiInlineText(label.suggested_fix)}</div>
+              </section>
+            ` : ""}
+          </article>
+        `;
+      }).join("");
+
+      const unmatchedAnnotations = annotations.filter((_, index) => !matchedAnnotationIndexes.has(index));
+      const noIssue = report.analysis_status === "no_error" || (labels.length > 0 && labels.every((label) =>
+        label.label_id === "QUALITY_NO_ERROR" || label.label_id === "UNKNOWN_OR_INSUFFICIENT_INFO"
+      ));
+      const emptyHtml = labels.length
+        ? ""
+        : `<div class="ai-review-empty ${noIssue ? "is-positive" : ""}">${escapeHtml(
+            noIssue ? t("ai.reviewNoIssuesNotice") : t("ai.noLabels")
+          )}</div>`;
+      const unmatchedHtml = unmatchedAnnotations.length
+        ? `<div>${renderErrorAnnotationsHtml(unmatchedAnnotations, false)}</div>`
+        : "";
 
       return `
-        <div style="margin-bottom:10px; font-size:13px;">
-          <div style="color: var(--text-muted); font-size: 12px; margin-bottom: 4px;">${escapeHtml(t("ai.unverifiedNotice"))}</div>
-          <div><strong>${escapeHtml(t("ai.overallAssessment"))}</strong> ${escapeHtml(report.overall_assessment || "—")}</div>
+        <div class="ai-review">
+          <header class="ai-review-header">
+            <div>
+              <div class="ai-review-title"><span aria-hidden="true">✦</span> ${escapeHtml(t("ai.reviewTitle"))}</div>
+              <div class="ai-review-subtitle">Owen + RAG</div>
+              <div class="ai-review-disclaimer">${escapeHtml(t("ai.unverifiedNotice"))}</div>
+            </div>
+            <div class="ai-review-header-meta">
+              <span class="status-pill ${statusClass}">${escapeHtml(stateText)}</span>
+              ${typeof report.analysis_time_ms === "number" && Number.isFinite(report.analysis_time_ms) ? `<span class="ai-review-meta">${escapeHtml(String(report.analysis_time_ms))} ms</span>` : ""}
+              <button class="btn btn-run" id="btnAiErrorAnalysis" style="height:28px; font-size:11px;" ${state.aiLoading ? "disabled" : ""}>${escapeHtml(t("ai.rerun"))}</button>
+            </div>
+          </header>
+          <section class="ai-review-assessment">
+            <div class="ai-review-eyebrow">${escapeHtml(t("ai.reviewOverall"))}</div>
+            <div class="ai-review-assessment-text">${formatAiInlineText(
+              report.overall_assessment_key
+                ? t(report.overall_assessment_key)
+                : report.overall_assessment || t("ai.reviewNoIssuesNotice")
+            )}</div>
+            ${primaryLabelHtml}
+            ${groupTags || verifiedCount ? `
+              <div class="ai-review-tags">
+                ${groupTags}
+                ${verifiedCount ? `<span class="ai-review-tag">${escapeHtml(t("ai.reviewVerified"))}: ${verifiedCount}</span>` : ""}
+              </div>
+            ` : ""}
+          </section>
+          <section>
+            <div class="ai-review-eyebrow">${escapeHtml(t("ai.reviewDetails"))}</div>
+            <div class="ai-review">${labelsHtml || emptyHtml}${unmatchedHtml}</div>
+          </section>
+          ${renderRagReferencesHtml(labels, t)}
         </div>
-        ${labelsHtml}
       `;
+    }
+
+    function formatAiInlineText(value) {
+      return escapeHtml(String(value || "—")).replace(/`([^`]+)`/g, "<code>$1</code>");
+    }
+
+    function renderRagReferencesHtml(labels, translate) {
+      const references = new Map();
+      labels.forEach((label) => {
+        (Array.isArray(label.rag_references) ? label.rag_references : []).forEach((reference) => {
+          const key = ragReferenceIdentity(reference);
+          const existing = references.get(key);
+          const labelIds = new Set([
+            ...(existing?.label_ids || (existing?.label_id ? [existing.label_id] : [])),
+            ...(label.label_id ? [label.label_id] : []),
+          ]);
+          if (!existing) {
+            references.set(key, { ...reference, label_id: label.label_id || "", label_ids: [...labelIds] });
+          } else {
+            const keepCandidate = ragReferenceScore(reference) > ragReferenceScore(existing);
+            references.set(key, {
+              ...(keepCandidate ? reference : existing),
+              label_id: [...labelIds][0] || "",
+              label_ids: [...labelIds],
+            });
+          }
+        });
+      });
+      const items = [...references.values()].sort((left, right) => {
+        return ragReferenceScore(right) - ragReferenceScore(left);
+      });
+      const itemsHtml = items.length
+        ? items.map((reference) => {
+            const filename = reference.filename || translate("common.unknown");
+            const score = typeof reference.score === "number"
+              ? `<span class="ai-review-meta">${escapeHtml(translate("ai.score"))}: ${escapeHtml(String(reference.score))}</span>`
+              : "";
+            const metadata = reference.metadata && typeof reference.metadata === "object"
+              ? Object.entries(reference.metadata).slice(0, 3).map(([key, value]) => {
+                  if (value === null || ["string", "number", "boolean"].includes(typeof value)) {
+                    return `${escapeHtml(key)}: ${escapeHtml(String(value))}`;
+                  }
+                  return "";
+                }).filter(Boolean).join(" · ")
+              : "";
+            const labelIds = Array.isArray(reference.label_ids) ? reference.label_ids : [];
+            const labelBadges = labelIds.map((labelId) =>
+              `<span class="ai-review-code">${escapeHtml(labelId)}</span>`
+            ).join(" ");
+            return `
+              <article class="ai-review-reference">
+                <div class="ai-review-reference-heading">
+                  <span><strong>${escapeHtml(filename)}</strong> ${labelBadges}</span>
+                  ${score}
+                </div>
+                <div class="ai-review-reference-content">${escapeHtml(reference.content || "—")}</div>
+                <details class="ai-review-reference-full">
+                  <summary>${escapeHtml(translate("ai.reviewReadMore"))}</summary>
+                  <div>${escapeHtml(reference.content || "—")}</div>
+                </details>
+                ${metadata ? `<div class="ai-review-meta" style="padding:0 9px 8px;">${metadata}</div>` : ""}
+              </article>
+            `;
+          }).join("")
+        : `<div class="ai-review-meta">${escapeHtml(translate("ai.reviewNoReferences"))}</div>`;
+      return `
+        <details class="ai-review-references">
+          <summary>
+            <span>${escapeHtml(translate("ai.reviewKnowledgeBase"))}</span>
+            <span class="ai-review-code">RAG</span>
+            <span class="ai-review-meta">${items.length}</span>
+          </summary>
+          <div class="ai-review-reference-list">${itemsHtml}</div>
+        </details>
+      `;
+    }
+
+    function deduplicateOwenLabels(labels) {
+      const unique = new Map();
+      labels.forEach((label) => {
+        const lineKey = Array.isArray(label.suspected_lines)
+          ? [...new Set(label.suspected_lines)].sort((a, b) => a - b).join(",")
+          : "";
+        const evidenceKey = String(label.evidence || "").trim().toLowerCase();
+        const key = `${label.label_id || ""}|${lineKey || evidenceKey}`;
+        const previous = unique.get(key);
+        if (!previous) {
+          unique.set(key, label);
+          return;
+        }
+        const compilerConfirmed = previous.evidence_source === "compiler_diagnostic"
+          || label.evidence_source === "compiler_diagnostic";
+        const compilerEvidence = label.evidence_source === "compiler_diagnostic"
+          ? label.evidence
+          : previous.evidence;
+        const refs = mergeRagReferences(
+          previous.rag_references || [],
+          label.rag_references || [],
+        );
+        unique.set(key, {
+          ...previous,
+          ...label,
+          evidence: compilerEvidence || previous.evidence || label.evidence,
+          explanation: previous.explanation || label.explanation,
+          suggested_fix: previous.suggested_fix || label.suggested_fix,
+          certainty_level: compilerConfirmed ? "confirmed_by_compiler" : (label.certainty_level || previous.certainty_level),
+          evidence_source: compilerConfirmed ? "compiler_diagnostic" : (label.evidence_source || previous.evidence_source),
+          rag_references: refs,
+        });
+      });
+      return [...unique.values()];
+    }
+
+    function ragReferenceIdentity(reference) {
+      if (reference.document_id) return `document:${reference.document_id}`;
+      if (reference.chunk_id) return `chunk:${reference.chunk_id}`;
+      const filename = String(reference.filename || "").trim().toLowerCase();
+      const content = String(reference.content || "").replace(/\s+/g, " ").trim().toLowerCase();
+      return `fallback:${filename}|${content}`;
+    }
+
+    function ragReferenceScore(reference) {
+      return typeof reference.score === "number" && Number.isFinite(reference.score)
+        ? reference.score
+        : Number.NEGATIVE_INFINITY;
+    }
+
+    function mergeRagReferences(...referenceLists) {
+      const merged = new Map();
+      referenceLists.flat().forEach((reference) => {
+        const key = ragReferenceIdentity(reference);
+        const previous = merged.get(key);
+        if (!previous || ragReferenceScore(reference) > ragReferenceScore(previous)) {
+          merged.set(key, reference);
+        }
+      });
+      return [...merged.values()].sort((left, right) => {
+        return ragReferenceScore(right) - ragReferenceScore(left);
+      });
+    }
+
+    function renderErrorAnnotationsHtml(annotations, onlyWithLines) {
+      const names = {
+        accepted: window.i18n.t("verdict.accepted"),
+        wrong_answer: window.i18n.t("annotation.wrongAnswer"),
+        presentation_error: window.i18n.t("annotation.presentationError"),
+        runtime_error: window.i18n.t("annotation.runtimeError"),
+        time_limit_exceeded: window.i18n.t("annotation.timeLimitExceeded"),
+        memory_limit_exceeded: window.i18n.t("annotation.memoryLimitExceeded"),
+        output_limit_exceeded: window.i18n.t("annotation.outputLimitExceeded"),
+      };
+      let items = Array.isArray(annotations) ? annotations : [];
+      if (onlyWithLines) {
+        items = items.filter((a) => Number.isInteger(a.line_start) && Number.isInteger(a.line_end));
+      }
+      if (!items.length) {
+        return `<div style="color: var(--text-muted);">${escapeHtml(window.i18n.t("annotation.none"))}</div>`;
+      }
+      return items.map((a) => {
+        const lineText = a.line_start && a.line_end
+          ? `${window.i18n.t("annotation.line")} ${a.line_start}${a.line_end !== a.line_start ? `–${a.line_end}` : ""}`
+          : window.i18n.t("annotation.lineUnknown");
+        return `
+          <div class="stat-box" style="margin-bottom:10px;">
+            <div style="display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+              <strong>${escapeHtml(names[a.label_id] || a.label_id)}</strong>
+              <code style="color:var(--text-muted);">${escapeHtml(a.evidence_source === "compiler_diagnostic" ? window.i18n.t("ai.reviewEvidenceSourceCompiler") : window.i18n.t("ai.reviewEvidenceSourceOwen"))}</code>
+            </div>
+            <div style="margin-top:6px; font-size:12.5px;"><strong>${escapeHtml(window.i18n.t("annotation.where"))}</strong> ${escapeHtml(lineText)}</div>
+            <div style="margin-top:4px; font-size:12.5px;"><strong>${escapeHtml(window.i18n.t("annotation.reason"))}</strong> ${escapeHtml(a.reason || window.i18n.t("annotation.noExplanation"))}</div>
+            <div style="margin-top:4px; font-size:12px; color:var(--text-muted);">${escapeHtml(a.confidence_note || "")}</div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    function renderSubmissionSourceWithAnnotations(sourceCode, annotations) {
+      const ranges = (Array.isArray(annotations) ? annotations : [])
+        .filter((a) => Number.isInteger(a.line_start) && Number.isInteger(a.line_end));
+      return (sourceCode || "").replace(/\r\n/g, "\n").split("\n").map((line, index) => {
+        const lineNumber = index + 1;
+        const highlighted = ranges.some((a) => lineNumber >= a.line_start && lineNumber <= a.line_end);
+        const style = highlighted ? ` style="background:rgba(255,77,79,.16); border-left:3px solid var(--red);"` : "";
+        return `<span${style}><code style="display:inline-block; width:42px; color:var(--text-muted);">${lineNumber}</code>${escapeHtml(line || " ")}</span>`;
+      }).join("<br>");
     }
 
     async function loadSubmissionDetail(id) {
@@ -1486,31 +2023,70 @@ int main() {
         }
 
         document.getElementById("detailHeading").textContent = `${t("detail.headingWithId", { id: sub.id })} — ${sub.problem_id}`;
-        document.getElementById("detailSubheading").textContent = `${t("detail.subtitle", { problem: sub.problem_id, time: formatDateTime(sub.created_at) })} | ${sub.language} | ${sub.status}`;
+        document.getElementById("detailSubheading").textContent = `${t("detail.subtitle", { problem: sub.problem_id, time: formatDateTime(sub.created_at) })} | ${sub.language} | ${localizedStatus(sub.status)}`;
 
         const comp = analysis.compiler || {};
         const verdict = comp.verdict || sub.compile_status || sub.status;
         const badge = document.getElementById("detailVerifiedBadge");
-        badge.textContent = verdict;
+        badge.textContent = localizedStatus(verdict);
         badge.className = `status-pill ${statusPillClass(verdict)}`;
 
         const diagList = Array.isArray(comp.diagnostics) && comp.diagnostics.length
           ? `<pre class="code-readonly" style="margin-top:8px; color:#ff9c9e;">${escapeHtml(comp.diagnostics.join("\n"))}</pre>`
           : `<div style="margin-top:6px; color: var(--text-muted);">${escapeHtml(t("common.none"))}</div>`;
+        const labelSourceText = sub.label_source === "owen"
+          ? t("detail.labelSourceOwen")
+          : sub.label_source === "models"
+            ? t("detail.labelSourceModels")
+            : "";
+        const currentLabelInfo = sub.current_label
+          ? `<div style="margin-top:6px;"><strong>${escapeHtml(t("detail.currentLabel"))}:</strong> ${escapeHtml(localizedStatus(sub.current_label))}${labelSourceText ? ` · ${escapeHtml(labelSourceText)}` : ""}</div>`
+          : analysis.model_label_status === "no_consensus"
+            ? `<div class="ai-review-meta" style="margin-top:6px;">${escapeHtml(t("detail.noModelConsensus"))}</div>`
+            : analysis.model_label_status === "unavailable"
+              ? `<div class="ai-review-meta" style="margin-top:6px;">${escapeHtml(t("detail.modelsUnavailable"))}</div>`
+              : "";
         document.getElementById("detailCompilerBox").innerHTML = `
-          <div>${escapeHtml(t("detail.compileStatus"))} <strong>${escapeHtml(comp.status || sub.compile_status || "—")}</strong> | ${escapeHtml(t("detail.execTime"))} <strong>${comp.execution_time_ms ?? 0} ms</strong></div>
+          <div>${escapeHtml(t("detail.compileStatus"))} <strong>${escapeHtml(localizedStatus(comp.status || sub.compile_status || "—"))}</strong> | ${escapeHtml(t("detail.execTime"))} <strong>${comp.execution_time_ms ?? 0} ms</strong></div>
+          ${currentLabelInfo}
           ${diagList}
         `;
 
         const mv = analysis.model_version || {};
         const mvText = [
-          mv.owen ? `Owen: ${mv.owen}` : "",
-          mv.taxonomy ? `Taxonomy: ${mv.taxonomy}` : "",
-          analysis.pipeline_version ? `Pipeline: ${analysis.pipeline_version}` : "",
+          mv.owen ? `${t("detail.modelOwen")} ${mv.owen}` : "",
+          mv.taxonomy ? `${t("detail.modelTaxonomy")} ${mv.taxonomy}` : "",
+          sub.model_version ? `${t("detail.modelClassifierModels")} ${sub.model_version}` : "",
+          analysis.pipeline_version ? `${t("detail.modelPipeline")} ${analysis.pipeline_version}` : "",
         ].filter(Boolean).join(" | ");
         document.getElementById("detailModelVersions").textContent = mvText || (sub.model_version || "");
 
-        document.getElementById("detailModelsGrid").innerHTML = renderOwenRagReportHtml(analysis.owen_rag);
+        let annotations = [];
+        try {
+          const settingsRes = await authFetch("/api/account/error-label-settings");
+          if (settingsRes.ok) {
+            state.errorLabelSettings = await settingsRes.json();
+          }
+        } catch (_) {}
+        try {
+          const annotationsRes = await authFetch(`/api/submissions/${id}/annotations`);
+          if (annotationsRes.ok) {
+            const annotationData = await annotationsRes.json();
+            annotations = Array.isArray(annotationData.error_annotations) ? annotationData.error_annotations : [];
+          }
+        } catch (_) {}
+
+        const showErrorLabels = state.errorLabelSettings.show_error_labels !== false;
+        const onlyWithLines = state.errorLabelSettings.only_with_line_evidence === true;
+        const errorLabelsCard = document.getElementById("detailErrorLabelsCard");
+        if (errorLabelsCard) errorLabelsCard.style.display = showErrorLabels ? "block" : "none";
+        if (showErrorLabels) {
+          document.getElementById("detailModelsGrid").innerHTML = `
+            ${renderErrorAnnotationsHtml(annotations, onlyWithLines)}
+          `;
+        } else {
+          document.getElementById("detailModelsGrid").innerHTML = "";
+        }
 
         const errCard = document.getElementById("detailErrorSummaryCard");
         if (sub.error_summary) {
@@ -1520,9 +2096,12 @@ int main() {
           errCard.style.display = "none";
         }
 
-        document.getElementById("detailSourceCode").innerHTML = highlightCpp(sub.source_code || "");
+        document.getElementById("detailSourceCode").innerHTML =
+          showErrorLabels
+            ? renderSubmissionSourceWithAnnotations(sub.source_code || "", onlyWithLines ? annotations.filter((a) => a.line_start && a.line_end) : annotations)
+            : escapeHtml(sub.source_code || "").replace(/\r\n/g, "\n").replace(/\n/g, "<br>");
       } catch (err) {
-        showAlert(alertEl, "error", `Failed to load submission detail: ${err.message}`);
+        showAlert(alertEl, "error", `${t("detail.loadFailed")} ${err.message}`);
       }
     }
 
@@ -1701,7 +2280,11 @@ int main() {
       }
     });
 
-    document.getElementById("btnHistRefresh").addEventListener("click", () => { state.historyPage = 1; loadSubmissionHistory(); });
+    document.getElementById("btnHistRefresh").addEventListener("click", () => {
+      state.historyPage = 1;
+      loadSubmissionHistory();
+      loadLabeledErrorStats();
+    });
     document.getElementById("histStatusFilter").addEventListener("change", () => { state.historyPage = 1; loadSubmissionHistory(); });
     document.getElementById("histSort").addEventListener("change", () => loadSubmissionHistory());
     document.getElementById("histSearch").addEventListener("input", () => loadSubmissionHistory());
@@ -1769,7 +2352,7 @@ int main() {
         adminLabelsCache = data.labels || [];
         renderAdminLabelsTable();
       } catch (err) {
-        showAlert(alertEl, "error", `Failed to load taxonomy labels: ${err.message}`);
+        showAlert(alertEl, "error", `${window.i18n.t("admin.failedLoadLabels")} ${err.message}`);
       }
     }
 
@@ -1810,16 +2393,17 @@ int main() {
         const data = await res.json();
         const lbl = data.label;
         box.style.display = "block";
-        document.getElementById("adminSelectedLabelTitle").textContent = `${lbl.label_id} — ${lbl.name_vi} (${lbl.name_en})`;
-        document.getElementById("adminSelectedLabelGroup").textContent = lbl.group_name || "Taxonomy";
+        const language = window.i18n.getLang();
+        document.getElementById("adminSelectedLabelTitle").textContent = `${lbl.label_id} — ${language === "en" ? (lbl.name_en || lbl.name_vi) : (lbl.name_vi || lbl.name_en)}`;
+        document.getElementById("adminSelectedLabelGroup").textContent = localizedTaxonomyGroup(lbl.group_name) || window.i18n.t("admin.taxonomyGroup");
         document.getElementById("adminSelectedLabelInfo").innerHTML = `
-          <div><strong>Mô tả:</strong> ${escapeHtml(lbl.description)}</div>
-          <div style="margin-top:4px;"><strong>Điều kiện nhận diện:</strong> ${escapeHtml(lbl.detection_criteria)}</div>
-          <div style="margin-top:4px;"><strong>Hướng dẫn sửa:</strong> ${escapeHtml(lbl.fix_guide)}</div>
+          <div><strong>${escapeHtml(window.i18n.t("admin.description"))}</strong> ${escapeHtml((language === "en" ? lbl.description_en : lbl.description_vi) || lbl.description || "")}</div>
+          <div style="margin-top:4px;"><strong>${escapeHtml(window.i18n.t("admin.detectionCriteria"))}</strong> ${escapeHtml((language === "en" ? lbl.detection_criteria_en : lbl.detection_criteria_vi) || lbl.detection_criteria || "")}</div>
+          <div style="margin-top:4px;"><strong>${escapeHtml(window.i18n.t("admin.fixGuide"))}</strong> ${escapeHtml((language === "en" ? lbl.fix_guide_en : lbl.fix_guide_vi) || lbl.fix_guide || "")}</div>
         `;
         renderAdminRagDocs(data.documents || []);
       } catch (err) {
-        showAlert(alertEl, "error", `Failed to load label details: ${err.message}`);
+        showAlert(alertEl, "error", `${window.i18n.t("admin.failedLoadLabelDetails")} ${err.message}`);
       }
     }
 
@@ -1845,7 +2429,7 @@ int main() {
             <div>
               <strong>${escapeHtml(d.filename)}</strong>
               <span class="badge badge-blue" style="margin-left:6px;">v${d.document_version}</span>
-              <span class="status-pill ok" style="margin-left:4px;">${escapeHtml(d.indexing_status)} (${d.chunk_count} chunks)</span>
+              <span class="status-pill ok" style="margin-left:4px;">${escapeHtml(localizedStatus(d.indexing_status))} (${escapeHtml(window.i18n.t("admin.chunks", { count: d.chunk_count }))})</span>
             </div>
             <button class="btn" data-delete-doc="${escapeHtml(d.document_id)}" style="height:26px; font-size:11px; color:var(--red);">${escapeHtml(t("common.delete"))}</button>
           </div>
@@ -1934,17 +2518,17 @@ int main() {
           <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
             <div>
               <strong>${escapeHtml(item.submission_id)}</strong> (${escapeHtml(item.problem_id || "—")})
-              <span class="status-pill">${escapeHtml(item.original_verdict || "—")}</span>
-              <span class="status-pill warn">${escapeHtml(item.verification_status)}</span>
+              <span class="status-pill">${escapeHtml(localizedStatus(item.original_verdict || "—"))}</span>
+              <span class="status-pill warn">${escapeHtml(localizedStatus(item.verification_status))}</span>
             </div>
             <div style="display:flex; gap:6px;">
               <button class="btn btn-submit" data-review-action="ACCEPT" data-sub-id="${escapeHtml(item.submission_id)}" style="height:26px; font-size:11px;">${escapeHtml(t("admin.approve"))}</button>
-              <button class="btn" data-review-action="MARK_UNCERTAIN" data-sub-id="${escapeHtml(item.submission_id)}" style="height:26px; font-size:11px;">? UNCERTAIN</button>
+              <button class="btn" data-review-action="MARK_UNCERTAIN" data-sub-id="${escapeHtml(item.submission_id)}" style="height:26px; font-size:11px;">? ${escapeHtml(t("admin.statusUncertain"))}</button>
               <button class="btn" data-review-action="REJECT" data-sub-id="${escapeHtml(item.submission_id)}" style="height:26px; font-size:11px; color:var(--red);">${escapeHtml(t("admin.reject"))}</button>
             </div>
           </div>
           <div style="margin-top:6px; font-size:12px;">
-            <strong>Labels:</strong>
+            <strong>${escapeHtml(t("admin.labels"))}</strong>
             ${(item.labels || []).map((l) => `<code>${escapeHtml(l.label_id)}</code> (${escapeHtml(l.evidence || "")})`).join(" | ")}
           </div>
           <pre class="code-readonly" style="margin-top:6px; max-height:120px; overflow:auto; font-size:11.5px;">${escapeHtml(item.source_code)}</pre>
@@ -1995,9 +2579,16 @@ int main() {
       if (hash === "#account" && state.user) {
         document.getElementById("acctEmail").textContent = state.user.email || window.i18n.t("common.none");
         document.getElementById("acctCreatedAt").textContent = formatDateTime(state.user.created_at);
+        renderLabeledErrorStats();
         renderHistoryTable(state.historyItems || []);
         if (typeof renderAdminLabelsTable === "function" && adminLabelsCache.length) {
           renderAdminLabelsTable();
+        }
+        if (selectedAdminLabelId && document.getElementById("adminLabelDetailBox")?.style.display !== "none") {
+          selectAdminLabel(selectedAdminLabelId);
+        }
+        if (document.getElementById("adminVerifyPanel")?.style.display !== "none") {
+          loadAdminAnnotations();
         }
       } else if (hash.startsWith("#submission/") && state.user) {
         const id = hash.slice("#submission/".length);

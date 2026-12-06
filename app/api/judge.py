@@ -45,6 +45,22 @@ def _normalize_output(text: str) -> str:
     return "\n".join(lines).strip()
 
 
+def _compare_output(actual: str, expected: str) -> str:
+    """Compare token values first, then report line-layout-only differences."""
+    actual_tokens = actual.split()
+    expected_tokens = expected.split()
+    if actual_tokens != expected_tokens:
+        return "Wrong Answer"
+
+    def normalized_lines(output: str) -> list[str]:
+        normalized = output.replace("\r\n", "\n").replace("\r", "\n").strip()
+        return [line.strip() for line in normalized.split("\n")] if normalized else []
+
+    if normalized_lines(actual) == normalized_lines(expected):
+        return "Accepted"
+    return "Presentation Error"
+
+
 def _is_unmodified_boilerplate(code: str, language: str = "C++") -> tuple[bool, str]:
     if not code or not code.strip():
         return True, "Empty Output"
@@ -194,10 +210,8 @@ def _execute_code_single(
 
     if run_result.returncode != 0:
         verdict = "Runtime Error"
-    elif actual_norm == expected_norm:
-        verdict = "Accepted"
     else:
-        verdict = "Wrong Answer"
+        verdict = _compare_output(actual_norm, expected_norm)
 
     return {
         "verdict": verdict,
@@ -215,6 +229,7 @@ def _execute_code_single(
 _DOCKER_VERDICT_MAP = {
     "ACCEPTED": "Accepted",
     "WRONG_ANSWER": "Wrong Answer",
+    "PRESENTATION_ERROR": "Presentation Error",
     "COMPILE_ERROR": "Compilation Error",
     "RUNTIME_ERROR": "Runtime Error",
     "TIME_LIMIT_EXCEEDED": "Time Limit Exceeded",
@@ -422,10 +437,8 @@ def _execute_batch_local(
                 stderr_val = run_result.stderr[-4000:]
                 if run_result.returncode != 0:
                     case_verdict = "Runtime Error"
-                elif actual_norm == expected_norm:
-                    case_verdict = "Accepted"
                 else:
-                    case_verdict = "Wrong Answer"
+                    case_verdict = _compare_output(actual_norm, expected_norm)
             except subprocess.TimeoutExpired:
                 duration_ms = 3000
                 actual_norm = ""

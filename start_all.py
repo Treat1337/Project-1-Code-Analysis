@@ -166,9 +166,9 @@ def shutdown(sig=None, frame=None):
 # Main
 # ---------------------------------------------------------------------------
 def main():
-    print(BOLD("\n╔══════════════════════════════════════════════╗"))
+    print(BOLD("\n╔═══════════════════════════════════════════════╗"))
     print(BOLD("║   Code Analysis Platform — Khởi động hệ thống ║"))
-    print(BOLD("╚══════════════════════════════════════════════╝"))
+    print(BOLD("╚═══════════════════════════════════════════════╝"))
 
     if not preflight():
         print(RED("Vui lòng sửa các lỗi trên trước khi chạy lại."))
