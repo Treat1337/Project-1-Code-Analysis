@@ -449,5 +449,6 @@ class TrainedASTNNModel:
         _problem_description: str = "",
         _sample_input: str = "",
         _sample_output: str = "",
+        **_kwargs: Any,
     ) -> dict[str, Any]:
         return self.predict_batch([code])[0]

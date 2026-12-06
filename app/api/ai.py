@@ -19,7 +19,8 @@ from typing import Any
 import requests
 from fastapi import APIRouter, HTTPException
 
-from app.config import QWEN_BASE_URL, QWEN_MODEL
+from app.config import CODE_NET_METADATA, PROBLEM_DESCRIPTIONS, QWEN_BASE_URL, QWEN_MODEL
+from app.services.problem_constraints import load_problem_metadata_map, resolve_problem_context
 from app.schemas.schemas import (
     ApiAiRequest,
     ClassifyRequest,
@@ -155,95 +156,90 @@ def feedback(request: FeedbackRequest) -> dict[str, Any]:
 # ML model classification (from app/main.py)
 # ---------------------------------------------------------------------------
 
-@router.post("/classify")
-def classify(request: ClassifyRequest) -> dict[str, Any]:
-    from app.main import classifier
-    return classifier.predict(
-        request.code,
-        request.compiler_message,
-        request.problem_description,
-        request.sample_input,
-        request.sample_output,
+_PROBLEM_META_CACHE: dict[str, dict[str, Any]] | None = None
+
+
+def _get_problem_context_for_request(request: ClassifyRequest) -> tuple[str, int | None, int | None]:
+    global _PROBLEM_META_CACHE
+    if _PROBLEM_META_CACHE is None:
+        _PROBLEM_META_CACHE = load_problem_metadata_map(CODE_NET_METADATA)
+    desc, tl_ms, ml_kb = resolve_problem_context(
+        request.problem_id,
+        descriptions_dir=PROBLEM_DESCRIPTIONS,
+        metadata_map=_PROBLEM_META_CACHE,
+    )
+    if request.problem_description and request.problem_description.strip():
+        desc = request.problem_description
+    return desc, tl_ms, ml_kb
+
+
+from pydantic import BaseModel, Field
+
+class OwenAnalysisRequest(ClassifyRequest):
+    analysis_mode: str = Field(default="error_analysis")
+    verdict: str = Field(default="")
+
+
+@router.post("/api/analysis/owen-rag")
+def api_owen_rag_analysis(request: OwenAnalysisRequest) -> dict[str, Any]:
+    """
+    On-demand AI Analysis endpoint:
+      - error_analysis: Owen + Label-based RAG for failing/unaccepted code
+      - potential_issues: Edge cases & potential risks for Accepted code
+      - optimize: Time/Space complexity, C++ Best Practices & Algorithm optimization for Accepted code
+    """
+    from app.services.owen_rag_pipeline import (
+        analyze_accepted_optimization,
+        analyze_accepted_potential_issues,
+        run_owen_rag_analysis,
+    )
+
+    desc, _, _ = _get_problem_context_for_request(request)
+    mode = (request.analysis_mode or "error_analysis").strip().lower()
+
+    if mode == "potential_issues":
+        return analyze_accepted_potential_issues(
+            code=request.code,
+            problem_id=request.problem_id or "",
+            problem_description=desc,
+        )
+    if mode == "optimize":
+        return analyze_accepted_optimization(
+            code=request.code,
+            problem_id=request.problem_id or "",
+            problem_description=desc,
+        )
+    return run_owen_rag_analysis(
+        code=request.code,
+        problem_id=request.problem_id or "",
+        original_verdict=request.verdict,
+        compiler_diagnostics=request.compiler_message,
+        problem_description=desc,
     )
 
 
 @router.post("/api/models/predict")
 def predict_models(request: ClassifyRequest) -> dict[str, Any]:
-    """Run ASTNN, CodeBERT, and CodeClassifier independently."""
-    from app.main import astnn_model, astnn_reason, codebert_model, codebert_reason, classifier
-    started = time.monotonic()
+    """
+    Endpoint called by the Go backend during Submit.
+    Delegates exclusively to the Owen + Label-based RAG pipeline
+    (legacy ASTNN, CodeBERT, CodeClassifier removed).
+    """
+    from app.services.owen_rag_pipeline import run_owen_rag_analysis
 
-    astnn_result = (
-        astnn_model.predict(
-            request.code,
-            request.compiler_message,
-            request.problem_description,
-            request.sample_input,
-            request.sample_output,
-        )
-        if astnn_model is not None
-        else {"available": False, "reason": astnn_reason}
+    desc, _, _ = _get_problem_context_for_request(request)
+    report = run_owen_rag_analysis(
+        code=request.code,
+        problem_id=request.problem_id or "",
+        compiler_diagnostics=request.compiler_message,
+        problem_description=desc,
     )
-    codebert_result = (
-        codebert_model.predict(
-            request.code,
-            request.compiler_message,
-            request.problem_description,
-            request.sample_input,
-            request.sample_output,
-        )
-        if codebert_model is not None
-        else {"available": False, "reason": codebert_reason}
-    )
-    classifier_result = classifier.predict(
-        request.code,
-        request.compiler_message,
-        request.problem_description,
-        request.sample_input,
-        request.sample_output,
-    )
-
-    elapsed_ms = round((time.monotonic() - started) * 1000)
     return {
-        "astnn": astnn_result,
-        "codebert": codebert_result,
-        "codeclassifier": classifier_result,
+        "owen_rag": report,
         "model_version": {
-            "astnn": "astnn-v1" if astnn_result.get("available") else "unavailable",
-            "codebert": "codebert-base-v1" if codebert_result.get("available") else "unavailable",
-            "codeclassifier": "tfidf-logreg-v1" if classifier_result.get("available") else "unavailable",
+            "owen": report.get("model_name") or QWEN_MODEL,
+            "taxonomy": report.get("taxonomy_version", "v1.0.0"),
         },
-        "pipeline_version": "v1",
-        "analysis_time_ms": elapsed_ms,
+        "pipeline_version": report.get("pipeline_version", "owen-rag-v1"),
+        "analysis_time_ms": report.get("analysis_time_ms", 0),
     }
-
-
-# ---------------------------------------------------------------------------
-# Learning / knowledge endpoints (from app/main.py)
-# ---------------------------------------------------------------------------
-
-@router.post("/learning/trace")
-def trace_learning(request: KnowledgeTraceRequest) -> dict[str, Any]:
-    from app.main import knowledge_tracer
-    return knowledge_tracer.predict(
-        [attempt.model_dump() for attempt in request.history],
-        request.next_test_case_ids,
-    )
-
-
-@router.post("/misconceptions/analyze")
-def analyze_misconceptions(request: MisconceptionRequest) -> dict[str, Any]:
-    from app.main import misconception_detector
-    return misconception_detector.analyze(
-        [attempt.model_dump() for attempt in request.attempts]
-    )
-
-
-@router.get("/knowledge/search")
-def search_knowledge(q: str, limit: int = 3) -> dict[str, Any]:
-    from app.main import knowledge_base
-    if not q.strip():
-        raise HTTPException(status_code=422, detail="Query must not be empty")
-    if not 1 <= limit <= 10:
-        raise HTTPException(status_code=422, detail="Limit must be between 1 and 10")
-    return {"results": knowledge_base.search(q, limit)}

@@ -20,14 +20,18 @@ from app.config import (
     CODE_NET_METADATA,
     CODE_NET_SOURCE,
     PROBLEM_DESCRIPTIONS,
+    TEST_CASE_DIR,
     TEST_IO_DATA,
 )
 from app.services.dataset_loader import (
     load_accepted_solution,
-    load_test_cases,
     sanitize_problem_html,
     extract_title,
     valid_problem_id,
+)
+from app.services.testcase_loader import (
+    get_display_test_cases,
+    resolve_test_cases,
 )
 
 router = APIRouter()
@@ -37,13 +41,16 @@ router = APIRouter()
 @lru_cache(maxsize=1)
 def api_problem_list() -> dict[str, object]:
     """List all problems that have both a description and test I/O data."""
-    if not (PROBLEM_DESCRIPTIONS.is_dir() and TEST_IO_DATA.is_dir()):
+    if not PROBLEM_DESCRIPTIONS.is_dir() or not (TEST_IO_DATA.is_dir() or TEST_CASE_DIR.is_dir()):
         return {"problems": []}
 
-    try:
-        available_io_ids = {p.name for p in TEST_IO_DATA.iterdir() if p.is_dir()}
-    except OSError:
-        available_io_ids = set()
+    available_io_ids: set[str] = set()
+    for source_dir in (TEST_CASE_DIR, TEST_IO_DATA):
+        if source_dir.is_dir():
+            try:
+                available_io_ids.update(p.name for p in source_dir.iterdir() if p.is_dir())
+            except OSError:
+                pass
 
     problem_ids: list[dict[str, str]] = []
     for description_path in sorted(PROBLEM_DESCRIPTIONS.glob("p*.html")):
@@ -85,14 +92,26 @@ def api_problem_detail(problem_id: str) -> dict[str, Any]:
     sanitized_html = sanitize_problem_html(source_html)
     plain = re.sub(r"<[^>]+>", " ", sanitized_html)
     plain = html_stdlib.unescape(re.sub(r"\s+", " ", plain)).strip()
-    test_cases = load_test_cases(problem_id)
+    resolution = resolve_test_cases(
+        problem_id,
+        testcase_dir=TEST_CASE_DIR,
+        io_data_dir=TEST_IO_DATA,
+    )
+    display_cases = get_display_test_cases(resolution)
     accepted_solution = load_accepted_solution(problem_id)
 
-    return {
+    response: dict[str, Any] = {
         "problem_id": problem_id,
         "title": title,
         "html": sanitized_html,
         "plain_text": plain,
-        "test_cases": test_cases,
+        "test_cases": display_cases,
+        "test_case_source": resolution.source,
+        "total_test_cases": len(resolution.cases),
         "accepted_solution": accepted_solution,
     }
+    if not resolution.cases:
+        response["test_case_error"] = (
+            f"No valid test cases found for problem {problem_id}."
+        )
+    return response

@@ -5,12 +5,16 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 
 	"code-analysis-backend/internal/database"
 	"code-analysis-backend/internal/models"
 )
 
-var ErrSubmissionNotFound = errors.New("submission not found")
+var (
+	ErrSubmissionNotFound   = errors.New("submission not found")
+	ErrDuplicateRequestID   = errors.New("duplicate submission request_id")
+)
 
 type SubmissionRepository struct {
 	db *sql.DB
@@ -62,6 +66,9 @@ func (r *SubmissionRepository) CreateProcessing(
 			userID, sourceCode, language, problemID, reqIDPtr,
 		)
 		if err != nil {
+			if requestID != "" && isUniqueConstraintErr(err) {
+				return ErrDuplicateRequestID
+			}
 			return fmt.Errorf("insert submission: %w", err)
 		}
 
@@ -270,6 +277,14 @@ func (r *SubmissionRepository) DeleteByIDForUser(ctx context.Context, submission
 
 type rowScanner interface {
 	Scan(dest ...any) error
+}
+
+func isUniqueConstraintErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unique constraint failed") || strings.Contains(msg, "constraint failed: unique")
 }
 
 func scanSubmissionRow(s rowScanner) (models.Submission, error) {

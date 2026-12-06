@@ -78,6 +78,7 @@ class FeedbackRequest(BaseModel):
 
 class ClassifyRequest(BaseModel):
     code: str = Field(min_length=1, max_length=MAX_CODE_BYTES)
+    problem_id: str | None = Field(default=None, pattern=r"^p\d{5}$")
     compiler_message: str = Field(default="", max_length=8192)
     problem_description: str = Field(default="", max_length=32768)
     sample_input: str = Field(default="", max_length=16384)
@@ -180,4 +181,4 @@ class ApiAiRequest(BaseModel):
     expected_output: str = ""
     stderr: str = ""
     language: str = "cpp"
-    model: str = "qwen2.5-coder:3b-instruct-q8_0"
+    model: str = "qwen3.5:4b"

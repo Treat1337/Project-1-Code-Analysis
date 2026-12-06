@@ -37,6 +37,7 @@ from transformers import (
     get_linear_schedule_with_warmup,
 )
 
+from app.config import CODE_NET_METADATA, PROBLEM_DESCRIPTIONS
 from app.services.astnn_model import (
     ASTNN_BASELINE_VERSION,
     ASTNN_EMBEDDING_SIZE,
@@ -57,6 +58,12 @@ from app.services.codebert_model import (
     CODEBERT_STATIC_VERSION,
     CodeBERTWithStaticFeatures,
     VALID_POOLING_MODES,
+)
+from app.services.problem_constraints import (
+    VALID_INPUT_MODES,
+    format_codebert_input,
+    load_problem_metadata_map,
+    resolve_problem_context,
 )
 from scripts.torch_datasets import (
     ASTNNDataset,
@@ -253,8 +260,31 @@ def _evaluate_codebert(
     return avg_loss, acc, macro_f1, predictions, infer_sec
 
 
+def _enrich_problem_context(examples: list[dict[str, Any]]) -> None:
+    """Attach problem_description, time_limit_ms, and memory_limit_kb from CodeNet metadata when missing."""
+    meta_map = load_problem_metadata_map(CODE_NET_METADATA)
+    cache: dict[str, tuple[str, int | None, int | None]] = {}
+    for ex in examples:
+        pid = (ex.get("problem_id") or "").strip()
+        if not pid:
+            continue
+        if pid not in cache:
+            cache[pid] = resolve_problem_context(
+                pid,
+                descriptions_dir=PROBLEM_DESCRIPTIONS,
+                metadata_map=meta_map,
+            )
+        desc, tl_ms, ml_kb = cache[pid]
+        if not (ex.get("problem_description") or "").strip() and desc:
+            ex["problem_description"] = desc
+        if ex.get("time_limit_ms") is None and tl_ms is not None:
+            ex["time_limit_ms"] = tl_ms
+        if ex.get("memory_limit_kb") is None and ml_kb is not None:
+            ex["memory_limit_kb"] = ml_kb
+
+
 def train_codebert(
-    examples: list[dict[str, str]],
+    examples: list[dict[str, Any]],
     train_indices: list[int],
     val_indices: list[int],
     test_indices: list[int],
@@ -269,11 +299,18 @@ def train_codebert(
     use_class_weights: bool = False,
     use_static_features: bool = False,
     pooling: str = "mean",
+    input_mode: str = "legacy",
+    early_stopping_patience: int = 2,
+    grad_accum_steps: int = 1,
+    gradient_checkpointing: bool = False,
     extra_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     tokenizer = AutoTokenizer.from_pretrained(model_name)
     model_dir = output_dir / "codebert"
     model_dir.mkdir(parents=True, exist_ok=True)
+
+    if input_mode in VALID_INPUT_MODES and input_mode != "code_only":
+        _enrich_problem_context(examples)
 
     # Extract and scale 16 static features (fit scaler strictly on train_indices)
     raw_static = extract_and_cache_static_features(
@@ -290,6 +327,8 @@ def train_codebert(
             pooling=pooling,
         ).to(device)
         model_version = CODEBERT_STATIC_VERSION
+        if gradient_checkpointing and hasattr(model.encoder, "gradient_checkpointing_enable"):
+            model.encoder.gradient_checkpointing_enable()
     else:
         scaled_static = raw_static
         model = AutoModelForSequenceClassification.from_pretrained(
@@ -299,25 +338,67 @@ def train_codebert(
             label2id={label: index for index, label in enumerate(classes)},
         ).to(device)
         model_version = CODEBERT_BASELINE_VERSION
+        if gradient_checkpointing and hasattr(model, "gradient_checkpointing_enable"):
+            model.gradient_checkpointing_enable()
 
     # Ensure all encoder and classification head layers are unfrozen
     for param in model.parameters():
         param.requires_grad = True
 
+    def _build_texts_and_stats(idxs: list[int]) -> tuple[list[str], dict[str, Any]]:
+        if input_mode == "legacy":
+            return [_model_text(examples[i], strip_boilerplate=True) for i in idxs], {}
+        texts_out: list[str] = []
+        tot_toks: list[int] = []
+        con_toks: list[int] = []
+        cod_toks: list[int] = []
+        trunc_cnt = 0
+        for i in idxs:
+            ex = examples[i]
+            txt, meta = format_codebert_input(
+                ex.get("raw_code") or ex["code"],
+                input_mode=input_mode,
+                problem_description=ex.get("problem_description", ""),
+                time_limit_ms=ex.get("time_limit_ms"),
+                memory_limit_kb=ex.get("memory_limit_kb"),
+                compiler_message=ex.get("compiler_message", ""),
+                tokenizer=tokenizer,
+                max_length=max_length,
+            )
+            texts_out.append(txt)
+            tu = meta.get("token_usage") or {}
+            if tu:
+                tot_toks.append(int(tu["total_tokens"]))
+                con_toks.append(int(tu["constraints_tokens"]))
+                cod_toks.append(int(tu["code_tokens"]))
+                if tu.get("code_truncated"):
+                    trunc_cnt += 1
+        stats = {
+            "avg_total_tokens": round(sum(tot_toks) / max(1, len(tot_toks)), 2) if tot_toks else 0.0,
+            "avg_constraints_tokens": round(sum(con_toks) / max(1, len(con_toks)), 2) if con_toks else 0.0,
+            "avg_code_tokens": round(sum(cod_toks) / max(1, len(cod_toks)), 2) if cod_toks else 0.0,
+            "truncated_rate": round(trunc_cnt / max(1, len(idxs)), 4),
+        }
+        return texts_out, stats
+
+    train_texts, train_tok_stats = _build_texts_and_stats(train_indices)
+    val_texts, _ = _build_texts_and_stats(val_indices)
+    test_texts, test_tok_stats = _build_texts_and_stats(test_indices)
+
     label_ids = {label: index for index, label in enumerate(classes)}
     collate_fn = make_codebert_collate_fn(tokenizer, max_length)
     train_ds = CodeBERTDataset(
-        [_model_text(examples[i], strip_boilerplate=True) for i in train_indices],
+        train_texts,
         scaled_static[train_indices],
         [label_ids[examples[i]["label"]] for i in train_indices],
     )
     val_ds = CodeBERTDataset(
-        [_model_text(examples[i], strip_boilerplate=True) for i in val_indices],
+        val_texts,
         scaled_static[val_indices],
         [label_ids[examples[i]["label"]] for i in val_indices],
     )
     test_ds = CodeBERTDataset(
-        [_model_text(examples[i], strip_boilerplate=True) for i in test_indices],
+        test_texts,
         scaled_static[test_indices],
         [label_ids[examples[i]["label"]] for i in test_indices],
     )
@@ -341,7 +422,8 @@ def train_codebert(
         },
     ]
     optimizer = AdamW(optimizer_grouped_parameters, lr=lr)
-    steps_per_epoch = max(1, len(train_loader))
+    accum = max(1, int(grad_accum_steps))
+    steps_per_epoch = max(1, (len(train_loader) + accum - 1) // accum)
     total_steps = steps_per_epoch * epochs
     warmup_steps = max(1, int(0.1 * total_steps))
     scheduler = get_linear_schedule_with_warmup(
@@ -362,6 +444,7 @@ def train_codebert(
 
     best_val_f1 = -1.0
     best_state: dict[str, Tensor] | None = None
+    no_improve_epochs = 0
     epoch_history: list[dict[str, Any]] = []
     val_true = [examples[i]["label"] for i in val_indices]
 
@@ -371,11 +454,11 @@ def train_codebert(
         batch_count = 0
         processed = 0
         progress_interval = max(1, len(train_loader) // 10)
-        for batch in train_loader:
+        optimizer.zero_grad(set_to_none=True)
+        for step_idx, batch in enumerate(train_loader, start=1):
             input_ids = batch["input_ids"].to(device)
             attention_mask = batch["attention_mask"].to(device)
             targets = batch["labels"].to(device)
-            optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", enabled=use_amp):
                 if use_static_features:
                     static_feats = batch["static_features"].to(device)
@@ -386,15 +469,18 @@ def train_codebert(
                     )["logits"]
                 else:
                     logits = model(input_ids=input_ids, attention_mask=attention_mask).logits
-                loss = nn.functional.cross_entropy(logits, targets, weight=weights)
+                loss = nn.functional.cross_entropy(logits, targets, weight=weights) / accum
             grad_scaler.scale(loss).backward()
-            grad_scaler.unscale_(optimizer)
-            nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            grad_scaler.step(optimizer)
-            grad_scaler.update()
-            scheduler.step()
 
-            total_loss += float(loss.detach())
+            if step_idx % accum == 0 or step_idx == len(train_loader):
+                grad_scaler.unscale_(optimizer)
+                nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                grad_scaler.step(optimizer)
+                grad_scaler.update()
+                scheduler.step()
+                optimizer.zero_grad(set_to_none=True)
+
+            total_loss += float(loss.detach()) * accum
             batch_count += 1
             processed += targets.size(0)
             if batch_count % progress_interval == 0 or processed == len(train_indices):
@@ -423,9 +509,18 @@ def train_codebert(
             f"val_acc={val_acc:.4f} | val_macro_f1={val_f1:.4f}",
             flush=True,
         )
-        if val_f1 >= best_val_f1:
+        if val_f1 > best_val_f1:
             best_val_f1 = val_f1
             best_state = copy.deepcopy(model.state_dict())
+            no_improve_epochs = 0
+        else:
+            no_improve_epochs += 1
+            if early_stopping_patience > 0 and no_improve_epochs >= early_stopping_patience:
+                print(
+                    f"CodeBERT | Early stopping at epoch {epoch + 1} (no val_macro_f1 improvement for {no_improve_epochs} epochs)",
+                    flush=True,
+                )
+                break
 
     training_time_sec = round(time.perf_counter() - train_start, 3)
     if best_state is not None:
@@ -445,6 +540,7 @@ def train_codebert(
     model_meta: dict[str, Any] = {
         "model_type": "codebert",
         "model_version": model_version,
+        "input_mode": input_mode,
         "use_static_features": use_static_features,
         "labels": classes,
         "max_length": max_length,
@@ -471,11 +567,14 @@ def train_codebert(
     merged_meta = {
         **(extra_metadata or {}),
         "model_version": model_version,
+        "input_mode": input_mode,
         "use_static_features": use_static_features,
         "pooling": pooling if use_static_features else "cls_hf_head",
         "training_time_sec": training_time_sec,
         "inference_time_sec": round(infer_sec, 4),
         "peak_cuda_memory_mb": peak_cuda_mb,
+        "train_token_stats": train_tok_stats,
+        "test_token_stats": test_tok_stats,
     }
     metrics = _print_and_build_report(
         "codebert",
@@ -760,6 +859,10 @@ def main(default_model: str | None = None) -> None:
         parser.add_argument("--codebert-model", default=CODEBERT_MODEL)
         parser.add_argument("--codebert-lr", type=float, default=2e-5)
         parser.add_argument("--pooling", choices=list(VALID_POOLING_MODES), default="mean")
+        parser.add_argument("--input-mode", choices=["legacy", *VALID_INPUT_MODES], default="legacy")
+        parser.add_argument("--early-stopping-patience", type=int, default=2)
+        parser.add_argument("--grad-accum-steps", type=int, default=1)
+        parser.add_argument("--gradient-checkpointing", action="store_true")
     parser.add_argument(
         "--use-static-features",
         action="store_true",
@@ -875,12 +978,18 @@ def main(default_model: str | None = None) -> None:
 
     use_cw = args.balance_strategy == "class_weight"
     pooling = getattr(args, "pooling", "mean")
+    input_mode = getattr(args, "input_mode", "legacy")
+    patience = getattr(args, "early_stopping_patience", 2)
+    grad_accum = getattr(args, "grad_accum_steps", 1)
+    grad_ckpt = getattr(args, "gradient_checkpointing", False)
     trainers = {
         "codebert": lambda: train_codebert(
             examples, train_idx, val_idx, test_idx, classes, args.output_dir,
             device, args.epochs, args.batch_size, args.max_length, args.codebert_model,
             lr=args.codebert_lr, use_class_weights=use_cw,
             use_static_features=args.use_static_features, pooling=pooling,
+            input_mode=input_mode, early_stopping_patience=patience,
+            grad_accum_steps=grad_accum, gradient_checkpointing=grad_ckpt,
             extra_metadata=extra_meta,
         ),
         "astnn": lambda: train_astnn(

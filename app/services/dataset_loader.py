@@ -22,7 +22,12 @@ from app.config import (
     CODE_NET_METADATA,
     CODE_NET_SOURCE,
     PROBLEM_DESCRIPTIONS,
+    TEST_CASE_DIR,
     TEST_IO_DATA,
+)
+from app.services.testcase_loader import (
+    resolve_test_cases,
+    valid_problem_id as _valid_problem_id,
 )
 
 
@@ -31,7 +36,7 @@ from app.config import (
 # ---------------------------------------------------------------------------
 
 def valid_problem_id(problem_id: str) -> bool:
-    return bool(re.fullmatch(r"p\d{5}", problem_id))
+    return _valid_problem_id(problem_id)
 
 
 # ---------------------------------------------------------------------------
@@ -69,54 +74,15 @@ def sanitize_problem_html(source: str) -> str:
 
 def load_test_cases(problem_id: str) -> list[dict[str, str]]:
     """
-    Load input/output test case pairs from:
-      derived/input_output/data/{problem_id}/
+    Load all valid input/output test case pairs for a problem using the
+    priority-based resolver (Dataset/TestCase first, CodeNet derived fallback).
     Returns list of {name, stdin, expected_stdout}.
     """
-    folder = TEST_IO_DATA / problem_id
-    if not folder.is_dir():
-        return []
-
-    cases: list[dict[str, str]] = []
-
-    # 1. Base input.txt & output.txt
-    in_base = folder / "input.txt"
-    out_base = folder / "output.txt"
-    if in_base.is_file() and out_base.is_file():
-        cases.append({
-            "name": "Case 1",
-            "stdin": in_base.read_text(encoding="utf-8", errors="replace"),
-            "expected_stdout": out_base.read_text(encoding="utf-8", errors="replace"),
-        })
-
-    # 2. Numbered pairs (input_1.txt, input_2.txt, ...)
-    numbered_inputs = sorted(folder.glob("input*.txt"))
-    for in_file in numbered_inputs:
-        if in_file.name == "input.txt":
-            continue
-        suffix = in_file.stem.removeprefix("input").lstrip("_")
-        out_file = folder / f"output_{suffix}.txt"
-        if not out_file.is_file():
-            out_file = folder / f"output{suffix}.txt"
-        if out_file.is_file():
-            cases.append({
-                "name": f"Case {len(cases) + 1}",
-                "stdin": in_file.read_text(encoding="utf-8", errors="replace"),
-                "expected_stdout": out_file.read_text(encoding="utf-8", errors="replace"),
-            })
-
-    # 3. Fallback for .in / .out pairs
-    if not cases:
-        for in_file in sorted(folder.glob("*.in")):
-            out_file = in_file.with_suffix(".out")
-            if out_file.is_file():
-                cases.append({
-                    "name": f"Case {len(cases) + 1}",
-                    "stdin": in_file.read_text(encoding="utf-8", errors="replace"),
-                    "expected_stdout": out_file.read_text(encoding="utf-8", errors="replace"),
-                })
-
-    return cases
+    return resolve_test_cases(
+        problem_id,
+        testcase_dir=TEST_CASE_DIR,
+        io_data_dir=TEST_IO_DATA,
+    ).cases
 
 
 # ---------------------------------------------------------------------------

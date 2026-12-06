@@ -62,5 +62,42 @@ func Migrate(ctx context.Context, db *sql.DB, migrationsFS fs.FS) error {
 		}
 	}
 
+	if err := ensureUserRoleColumn(ctx, db); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func ensureUserRoleColumn(ctx context.Context, db *sql.DB) error {
+	rows, err := db.QueryContext(ctx, "PRAGMA table_info(users)")
+	if err != nil {
+		return fmt.Errorf("inspect users table: %w", err)
+	}
+	defer rows.Close()
+
+	hasRole := false
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return fmt.Errorf("scan users table_info: %w", err)
+		}
+		if strings.EqualFold(name, "role") {
+			hasRole = true
+			break
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate users table_info: %w", err)
+	}
+	if !hasRole {
+		if _, err := db.ExecContext(ctx, "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'"); err != nil {
+			return fmt.Errorf("add users.role column: %w", err)
+		}
+	}
 	return nil
 }

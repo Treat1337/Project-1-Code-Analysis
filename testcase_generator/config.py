@@ -1,0 +1,21 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DATASET_DIR = PROJECT_ROOT / "Dataset"
+CODE_NET_ROOT = DATASET_DIR / "Project_CodeNet"
+DESCRIPTIONS_DIR = CODE_NET_ROOT / "problem_descriptions"
+METADATA_DIR = CODE_NET_ROOT / "metadata"
+SOURCE_DIR = CODE_NET_ROOT / "data"
+TESTCASE_DIR = DATASET_DIR / "TestCase"
+
+GENERATOR_VERSION = "1.0.0"
+RUNNER_IMAGE = "code-analysis-runner:latest"
+MAX_INPUT_BYTES = 16 * 1024
+MAX_OUTPUT_BYTES = 256 * 1024
+TARGET_TESTCASES = 10
+MIN_VERIFIED_TESTCASES = 5
+COMPILE_TIMEOUT_SECONDS = 15.0
+CASE_TIMEOUT_SECONDS = 15.0
+MAX_CONCURRENT_PROBLEMS = 1

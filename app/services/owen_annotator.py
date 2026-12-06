@@ -1,0 +1,575 @@
+"""
+app/services/owen_annotator.py — Owen-based C/C++ error analysis, annotation,
+JSON schema validation, and batch dataset pipeline with retry/resume.
+"""
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import logging
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, ValidationError
+
+from app.config import (
+    AI_API_KEY,
+    AI_BASE_URL,
+    AI_MODEL,
+    OWEN_PIPELINE_DIR,
+    QWEN_BASE_URL,
+    QWEN_ENABLED,
+    QWEN_MODEL,
+    TAXONOMY_VERSION,
+)
+from app.services.db_store import db_session, ensure_schema
+from app.services.taxonomy import get_taxonomy_summary_for_prompt, get_valid_label_ids
+
+logger = logging.getLogger(__name__)
+
+
+class OwenAPIError(RuntimeError):
+    """Raised when Owen LLM provider fails or returns invalid output."""
+
+
+class OwenLabelItem(BaseModel):
+    label_id: str = Field(min_length=1)
+    confidence: float = Field(ge=0.0, le=1.0)
+    severity: Literal["low", "medium", "high", "critical"] = "medium"
+    evidence: str = Field(min_length=3)
+    suspected_lines: list[int] = Field(default_factory=list)
+    explanation: str = Field(min_length=3)
+    suggested_fix: str = ""
+
+
+class OwenAnnotationOutput(BaseModel):
+    submission_id: str = Field(min_length=1)
+    problem_id: str = ""
+    classification_status: Literal["classified", "uncertain", "unknown", "no_error"]
+    labels: list[OwenLabelItem] = Field(default_factory=list)
+    insufficient_evidence: bool = False
+    needs_review: bool = False
+
+
+def check_owen_quota(timeout: float = 3.0) -> dict[str, Any]:
+    """
+    Check Owen/LLM provider availability and quota status before running a batch.
+    Local Ollama (qwen3.5:4b) has no external token quota limit when reachable.
+    """
+    if QWEN_ENABLED:
+        try:
+            req = urllib.request.Request(f"{QWEN_BASE_URL}/api/tags")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            models = [m.get("name", "") for m in data.get("models", [])]
+            has_model = any(QWEN_MODEL in m for m in models)
+            return {
+                "available": has_model,
+                "provider": "ollama_local",
+                "model": QWEN_MODEL,
+                "quota_unlimited_local": True,
+                "available_models": models,
+                "reason": "" if has_model else f"Model {QWEN_MODEL} not found in Ollama",
+            }
+        except Exception as exc:
+            if not AI_API_KEY:
+                return {
+                    "available": False,
+                    "provider": "ollama_local",
+                    "model": QWEN_MODEL,
+                    "quota_unlimited_local": True,
+                    "reason": f"Ollama unreachable at {QWEN_BASE_URL}: {exc}",
+                }
+
+    if AI_API_KEY:
+        return {
+            "available": True,
+            "provider": "openai_compatible",
+            "model": AI_MODEL,
+            "quota_unlimited_local": False,
+            "reason": "External API key configured",
+        }
+
+    return {
+        "available": False,
+        "provider": "none",
+        "model": "",
+        "quota_unlimited_local": False,
+        "reason": "Neither local Ollama nor AI_API_KEY is configured",
+    }
+
+
+def _numbered_code(source_code: str) -> str:
+    lines = source_code.splitlines()
+    return "\n".join(f"{idx}: {line}" for idx, line in enumerate(lines, start=1))
+
+
+def build_owen_annotation_prompt(
+    *,
+    submission_id: str,
+    source_code: str,
+    problem_id: str = "",
+    original_verdict: str = "",
+    compiler_diagnostics: str = "",
+    problem_description: str = "",
+    db_path: Path | None = None,
+) -> str:
+    taxonomy_text = get_taxonomy_summary_for_prompt(db_path=db_path)
+    numbered = _numbered_code(source_code[:6000])
+    diag_block = compiler_diagnostics.strip()[:1500] or "(none)"
+    desc_block = problem_description.strip()[:1500] or "(not provided)"
+
+    return (
+        "You are Owen, a strict static and semantic C/C++ code error analyzer.\n"
+        "Analyze the submission below and return ONLY valid JSON matching the required schema.\n\n"
+        "MANDATORY RULES:\n"
+        "1. Only assign a label when there is concrete evidence in the source code or compiler diagnostics.\n"
+        "2. Do NOT infer errors solely from variable names.\n"
+        "3. Do NOT assume every Wrong Answer is a logic error; check I/O, types, overflow, bounds.\n"
+        "4. Do NOT assume every Runtime Error is a memory error; check division by zero, infinite recursion, etc.\n"
+        "5. Distinguish confirmed errors from uncertain/potential issues (set needs_review=true if unsure).\n"
+        "6. You may assign multiple labels if multiple distinct bugs exist.\n"
+        "7. If evidence is insufficient or problem context is missing to decide logic bugs, use "
+        "`UNKNOWN_OR_INSUFFICIENT_INFO` and set `insufficient_evidence: true`.\n"
+        "8. NEVER invent fake evidence or line numbers. Every line in `suspected_lines` must exist in the numbered code.\n"
+        "9. ONLY use exact `label_id` values from the Approved Error Taxonomy below.\n\n"
+        f"{taxonomy_text}\n\n"
+        "INPUT CONTEXT:\n"
+        f"- submission_id: {submission_id}\n"
+        f"- problem_id: {problem_id or 'unknown'}\n"
+        f"- original_verdict: {original_verdict or 'unknown'}\n"
+        f"- compiler_diagnostics: {diag_block}\n"
+        f"- problem_description: {desc_block}\n\n"
+        "NUMBERED SOURCE CODE:\n"
+        f"```cpp\n{numbered}\n```\n\n"
+        "OUTPUT JSON SCHEMA (return ONLY raw JSON, no markdown fences):\n"
+        "{\n"
+        f'  "submission_id": "{submission_id}",\n'
+        f'  "problem_id": "{problem_id}",\n'
+        '  "classification_status": "classified | uncertain | unknown | no_error",\n'
+        '  "labels": [\n'
+        "    {\n"
+        '      "label_id": "EXACT_LABEL_ID_FROM_TAXONOMY",\n'
+        '      "confidence": 0.0,\n'
+        '      "severity": "low | medium | high | critical",\n'
+        '      "evidence": "Direct quote or concrete observation from the code/diagnostic",\n'
+        '      "suspected_lines": [1],\n'
+        '      "explanation": "Why this causes the bug",\n'
+        '      "suggested_fix": "Actionable fix"\n'
+        "    }\n"
+        "  ],\n"
+        '  "insufficient_evidence": false,\n'
+        '  "needs_review": false\n'
+        "}\n"
+    )
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any]:
+    text = raw_text.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        raise OwenAPIError(f"Owen response did not contain a JSON object: {text[:200]}")
+    try:
+        return json.loads(text[start : end + 1])
+    except json.JSONDecodeError as exc:
+        raise OwenAPIError(f"Invalid JSON from Owen: {exc}") from exc
+
+
+def call_owen_llm(
+    prompt: str,
+    *,
+    model: str | None = None,
+    timeout: int = 90,
+    max_retries: int = 3,
+) -> tuple[str, str]:
+    """Call Owen (local Ollama or OpenAI-compatible API) with retry and backoff."""
+    last_err: Exception | None = None
+    target_model = model or QWEN_MODEL
+
+    for attempt in range(1, max_retries + 1):
+        try:
+            if QWEN_ENABLED:
+                payload = json.dumps({
+                    "model": target_model,
+                    "prompt": prompt,
+                    "stream": False,
+                    "think": False,
+                    "format": "json",
+                    "options": {"temperature": 0.1},
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    f"{QWEN_BASE_URL}/api/generate",
+                    data=payload,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                text = str(data.get("response", "")).strip()
+                if not text:
+                    raise OwenAPIError("Owen returned empty response")
+                return text, target_model
+
+            if AI_API_KEY:
+                payload = json.dumps({
+                    "model": AI_MODEL,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": 0.1,
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    f"{AI_BASE_URL}/chat/completions",
+                    data=payload,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {AI_API_KEY}",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                text = data["choices"][0]["message"]["content"]
+                return str(text).strip(), AI_MODEL
+
+            raise OwenAPIError("No Owen LLM provider is enabled")
+        except (urllib.error.URLError, TimeoutError, OwenAPIError, KeyError, json.JSONDecodeError) as exc:
+            last_err = exc
+            logger.warning("Owen API attempt %d/%d failed: %s", attempt, max_retries, exc)
+            if attempt < max_retries:
+                time.sleep(min(2.0 ** (attempt - 1), 8.0))
+
+    raise OwenAPIError(f"Owen failed after {max_retries} attempts: {last_err}")
+
+
+def validate_owen_output(
+    raw_json_or_text: str | dict[str, Any],
+    *,
+    submission_id: str,
+    problem_id: str,
+    source_code: str,
+    db_path: Path | None = None,
+) -> tuple[OwenAnnotationOutput, list[str]]:
+    """
+    Validate Owen output against Pydantic schema AND approved taxonomy.
+    Returns (validated_output, validation_warnings).
+    """
+    parsed = (
+        _extract_json_object(raw_json_or_text)
+        if isinstance(raw_json_or_text, str)
+        else dict(raw_json_or_text)
+    )
+    parsed["submission_id"] = submission_id
+    if problem_id and not parsed.get("problem_id"):
+        parsed["problem_id"] = problem_id
+
+    try:
+        output = OwenAnnotationOutput.model_validate(parsed)
+    except ValidationError as exc:
+        raise OwenAPIError(f"Owen JSON failed schema validation: {exc}") from exc
+
+    valid_ids = get_valid_label_ids(active_only=True, db_path=db_path)
+    total_lines = max(1, len(source_code.splitlines()))
+    warnings: list[str] = []
+    filtered_labels: list[OwenLabelItem] = []
+
+    for item in output.labels:
+        if item.label_id not in valid_ids:
+            warnings.append(f"Rejected unknown label_id '{item.label_id}' outside approved taxonomy")
+            continue
+        valid_lines = [ln for ln in item.suspected_lines if 1 <= ln <= total_lines]
+        if len(valid_lines) != len(item.suspected_lines):
+            warnings.append(
+                f"Clamped out-of-range suspected_lines for {item.label_id} (code has {total_lines} lines)"
+            )
+        filtered_labels.append(item.model_copy(update={"suspected_lines": valid_lines}))
+
+    if not filtered_labels:
+        warnings.append("No valid taxonomy labels remained; marking as unknown/needs_review")
+        output = output.model_copy(
+            update={
+                "classification_status": "unknown",
+                "insufficient_evidence": True,
+                "needs_review": True,
+                "labels": [
+                    OwenLabelItem(
+                        label_id="UNKNOWN_OR_INSUFFICIENT_INFO",
+                        confidence=0.3,
+                        severity="low",
+                        evidence="No valid taxonomy label could be verified from Owen output.",
+                        suspected_lines=[],
+                        explanation="Insufficient or unvalidated classification evidence.",
+                        suggested_fix="Manual review required.",
+                    )
+                ],
+            }
+        )
+    else:
+        output = output.model_copy(update={"labels": filtered_labels})
+        if warnings:
+            output = output.model_copy(update={"needs_review": True})
+
+    return output, warnings
+
+
+def annotate_submission(
+    *,
+    submission_id: str,
+    source_code: str,
+    problem_id: str = "",
+    original_verdict: str = "",
+    compiler_diagnostics: str = "",
+    problem_description: str = "",
+    llm_caller: Any = None,
+    db_path: Path | None = None,
+    save_to_db: bool = True,
+) -> dict[str, Any]:
+    """Analyze a single submission with Owen, validate against taxonomy, and persist."""
+    ensure_schema(db_path)
+    prompt = build_owen_annotation_prompt(
+        submission_id=submission_id,
+        source_code=source_code,
+        problem_id=problem_id,
+        original_verdict=original_verdict,
+        compiler_diagnostics=compiler_diagnostics,
+        problem_description=problem_description,
+        db_path=db_path,
+    )
+    caller = llm_caller or call_owen_llm
+    raw_text, model_name = caller(prompt)
+    validated, warnings = validate_owen_output(
+        raw_text,
+        submission_id=submission_id,
+        problem_id=problem_id,
+        source_code=source_code,
+        db_path=db_path,
+    )
+
+    from app.services.label_verifier import auto_verify_annotation
+
+    verification = auto_verify_annotation(
+        validated=validated,
+        source_code=source_code,
+        warnings=warnings,
+    )
+
+    record = {
+        "submission_id": submission_id,
+        "problem_id": problem_id,
+        "original_verdict": original_verdict,
+        "classification_status": validated.classification_status,
+        "labels": [lbl.model_dump() for lbl in validated.labels],
+        "insufficient_evidence": validated.insufficient_evidence,
+        "needs_review": validated.needs_review or verification["needs_review"],
+        "verification_status": verification["status"],
+        "validation_warnings": warnings + verification["issues"],
+        "model_name": model_name,
+        "taxonomy_version": TAXONOMY_VERSION,
+    }
+
+    if save_to_db:
+        labels_json = json.dumps(record["labels"], ensure_ascii=False)
+        verified_json = (
+            labels_json if verification["status"] == "VERIFIED" else "[]"
+        )
+        with db_session(db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO owen_annotations (
+                    submission_id, problem_id, original_verdict, source_code,
+                    compiler_diagnostics, classification_status, raw_owen_json,
+                    labels_json, insufficient_evidence, needs_review,
+                    verification_status, verified_labels_json,
+                    review_notes, taxonomy_version, model_name, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(submission_id) DO UPDATE SET
+                    problem_id = excluded.problem_id,
+                    original_verdict = excluded.original_verdict,
+                    source_code = excluded.source_code,
+                    compiler_diagnostics = excluded.compiler_diagnostics,
+                    classification_status = excluded.classification_status,
+                    raw_owen_json = excluded.raw_owen_json,
+                    labels_json = excluded.labels_json,
+                    insufficient_evidence = excluded.insufficient_evidence,
+                    needs_review = excluded.needs_review,
+                    verification_status = excluded.verification_status,
+                    verified_labels_json = excluded.verified_labels_json,
+                    review_notes = excluded.review_notes,
+                    taxonomy_version = excluded.taxonomy_version,
+                    model_name = excluded.model_name,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (
+                    submission_id,
+                    problem_id,
+                    original_verdict,
+                    source_code,
+                    compiler_diagnostics,
+                    validated.classification_status,
+                    raw_text,
+                    labels_json,
+                    1 if record["insufficient_evidence"] else 0,
+                    1 if record["needs_review"] else 0,
+                    verification["status"],
+                    verified_json,
+                    "; ".join(record["validation_warnings"]),
+                    TAXONOMY_VERSION,
+                    model_name,
+                ),
+            )
+    return record
+
+
+def inspect_dataset_records(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """Pre-annotation dataset quality & verdict distribution inspection."""
+    verdict_counts: dict[str, int] = {}
+    empty_code = 0
+    seen_hashes: set[str] = set()
+    duplicates = 0
+    malformed = 0
+
+    for rec in records:
+        code = str(rec.get("source_code") or rec.get("code") or "")
+        sub_id = str(rec.get("submission_id") or "").strip()
+        verdict = str(rec.get("verdict") or rec.get("status") or "Unknown").strip()
+        verdict_counts[verdict] = verdict_counts.get(verdict, 0) + 1
+        if not sub_id or not code.strip():
+            empty_code += 1
+            if not sub_id:
+                malformed += 1
+            continue
+        h = hashlib.sha256(code.encode("utf-8", errors="replace")).hexdigest()
+        if h in seen_hashes:
+            duplicates += 1
+        seen_hashes.add(h)
+
+    return {
+        "total_records": len(records),
+        "empty_or_missing_code": empty_code,
+        "duplicate_code_count": duplicates,
+        "malformed_records": malformed,
+        "verdict_distribution": verdict_counts,
+    }
+
+
+def load_sample_codenet_records(
+    csv_path: Path,
+    *,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """Read representative records from a CodeNet verdicts CSV without modifying it."""
+    if not csv_path.is_file():
+        return []
+    records: list[dict[str, Any]] = []
+    with csv_path.open("r", encoding="utf-8", errors="replace", newline="") as f:
+        reader = csv.DictReader(f)
+        for idx, row in enumerate(reader, start=1):
+            code = str(row.get("code") or row.get("source_code") or "")
+            if not code.strip():
+                continue
+            sub_id = str(row.get("submission_id") or "").strip() or f"CODENET_{idx:05d}"
+            records.append({
+                "submission_id": sub_id,
+                "problem_id": str(row.get("problem_id") or "").strip(),
+                "verdict": str(row.get("status") or row.get("verdict") or row.get("label") or "").strip(),
+                "source_code": code,
+                "compiler_diagnostics": str(row.get("compiler_message") or row.get("diagnostic") or ""),
+            })
+            if len(records) >= limit:
+                break
+    return records
+
+
+def run_batch_annotation(
+    records: list[dict[str, Any]],
+    *,
+    output_dir: Path | None = None,
+    batch_size: int = 5,
+    resume: bool = True,
+    llm_caller: Any = None,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """
+    Run batch Owen annotation with resume, per-batch persistence, and separate
+    output files (raw_dataset.jsonl, owen_annotations.jsonl).
+    """
+    ensure_schema(db_path)
+    out_dir = output_dir or OWEN_PIPELINE_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    raw_file = out_dir / "raw_dataset.jsonl"
+    ann_file = out_dir / "owen_annotations.jsonl"
+
+    with raw_file.open("w", encoding="utf-8") as rf:
+        for rec in records:
+            rf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    done_ids: set[str] = set()
+    if resume and ann_file.is_file():
+        for line in ann_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                done_ids.add(str(json.loads(line)["submission_id"]))
+            except Exception:
+                continue
+
+    processed = 0
+    skipped = 0
+    failed = 0
+    results: list[dict[str, Any]] = []
+
+    pending = [r for r in records if str(r.get("submission_id", "")).strip() not in done_ids]
+    skipped = len(records) - len(pending)
+
+    for start in range(0, len(pending), batch_size):
+        batch = pending[start : start + batch_size]
+        batch_outputs: list[dict[str, Any]] = []
+        for rec in batch:
+            sub_id = str(rec.get("submission_id", "")).strip()
+            code = str(rec.get("source_code") or rec.get("code") or "")
+            if not sub_id or not code.strip():
+                failed += 1
+                continue
+            try:
+                res = annotate_submission(
+                    submission_id=sub_id,
+                    source_code=code,
+                    problem_id=str(rec.get("problem_id") or ""),
+                    original_verdict=str(rec.get("verdict") or ""),
+                    compiler_diagnostics=str(rec.get("compiler_diagnostics") or ""),
+                    llm_caller=llm_caller,
+                    db_path=db_path,
+                    save_to_db=True,
+                )
+                batch_outputs.append(res)
+                results.append(res)
+                processed += 1
+            except Exception as exc:
+                logger.error("Failed annotating %s: %s", sub_id, exc)
+                failed += 1
+
+        if batch_outputs:
+            with ann_file.open("a", encoding="utf-8") as af:
+                for item in batch_outputs:
+                    af.write(json.dumps(item, ensure_ascii=False) + "\n")
+
+    return {
+        "total_input": len(records),
+        "skipped_already_annotated": skipped,
+        "processed": processed,
+        "failed": failed,
+        "raw_dataset_path": str(raw_file),
+        "owen_annotations_path": str(ann_file),
+        "results": results,
+    }

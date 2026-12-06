@@ -49,9 +49,9 @@ func (r *UserRepository) Create(ctx context.Context, username string, email *str
 		var emailVal sql.NullString
 		err = tx.QueryRowContext(
 			ctx,
-			`SELECT id, username, email, password_hash, created_at FROM users WHERE id = ?`,
+			`SELECT id, username, email, role, password_hash, created_at FROM users WHERE id = ?`,
 			id,
-		).Scan(&created.ID, &created.Username, &emailVal, &created.PasswordHash, &created.CreatedAt)
+		).Scan(&created.ID, &created.Username, &emailVal, &created.Role, &created.PasswordHash, &created.CreatedAt)
 		if err != nil {
 			return fmt.Errorf("select created user: %w", err)
 		}
@@ -72,9 +72,9 @@ func (r *UserRepository) GetByUsernameOrEmail(ctx context.Context, identifier st
 
 	err := r.db.QueryRowContext(
 		ctx,
-		`SELECT id, username, email, password_hash, created_at FROM users WHERE username = ? OR email = ?`,
+		`SELECT id, username, email, role, password_hash, created_at FROM users WHERE username = ? OR email = ?`,
 		identifier, identifier,
-	).Scan(&user.ID, &user.Username, &emailVal, &user.PasswordHash, &user.CreatedAt)
+	).Scan(&user.ID, &user.Username, &emailVal, &user.Role, &user.PasswordHash, &user.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return models.User{}, ErrUserNotFound
 	}
@@ -133,9 +133,9 @@ func (r *UserRepository) GetByID(ctx context.Context, id int64) (models.User, er
 
 	err := r.db.QueryRowContext(
 		ctx,
-		`SELECT id, username, email, password_hash, created_at FROM users WHERE id = ?`,
+		`SELECT id, username, email, role, password_hash, created_at FROM users WHERE id = ?`,
 		id,
-	).Scan(&user.ID, &user.Username, &emailVal, &user.PasswordHash, &user.CreatedAt)
+	).Scan(&user.ID, &user.Username, &emailVal, &user.Role, &user.PasswordHash, &user.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return models.User{}, ErrUserNotFound
 	}

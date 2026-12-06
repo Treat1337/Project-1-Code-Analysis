@@ -18,6 +18,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 # Dataset paths
 # ---------------------------------------------------------------------------
 DATASET_DIR: Path = PROJECT_ROOT / "Dataset"
+TEST_CASE_DIR: Path = DATASET_DIR / "TestCase"
 CODE_NET_ROOT: Path = DATASET_DIR / "Project_CodeNet"
 PROBLEM_DESCRIPTIONS: Path = CODE_NET_ROOT / "problem_descriptions"
 TEST_IO_DATA: Path = CODE_NET_ROOT / "derived" / "input_output" / "data"
@@ -61,6 +62,15 @@ TEMP_DIR: Path = PROJECT_ROOT / "temp"
 TEMP_DIR.mkdir(parents=True, exist_ok=True)
 
 # ---------------------------------------------------------------------------
+# Owen Taxonomy, Annotation & Label-based RAG Storage
+# ---------------------------------------------------------------------------
+APP_DB_PATH: Path = Path(
+    os.getenv("APP_DB_PATH", str(PROJECT_ROOT / "backend" / "data" / "code_analysis.db"))
+).resolve()
+OWEN_PIPELINE_DIR: Path = DATASET_DIR / "owen_pipeline"
+TAXONOMY_VERSION: str = "v1.0.0"
+
+# ---------------------------------------------------------------------------
 # Server / network
 # ---------------------------------------------------------------------------
 HOST: str = os.getenv("HOST", "0.0.0.0")
@@ -71,7 +81,7 @@ PORT: int = int(os.getenv("PORT", "8000"))
 # ---------------------------------------------------------------------------
 QWEN_ENABLED: bool = os.getenv("QWEN_ENABLED", "1").strip().lower() not in {"0", "false", "no"}
 QWEN_BASE_URL: str = os.getenv("QWEN_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
-QWEN_MODEL: str = os.getenv("QWEN_MODEL", "qwen2.5-coder:3b-instruct-q8_0")
+QWEN_MODEL: str = os.getenv("QWEN_MODEL", "qwen3.5:4b")
 
 AI_API_KEY: str = os.getenv("AI_API_KEY", "").strip()
 AI_BASE_URL: str = os.getenv("AI_BASE_URL", "https://api.openai.com/v1").rstrip("/")

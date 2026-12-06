@@ -151,11 +151,14 @@ func defaultWorkingAI() services.AIClient {
 	return stubAIClient{
 		fn: func(ctx context.Context, req services.AIPredictRequest) (services.AIPredictResult, error) {
 			return services.AIPredictResult{
-				ASTNN:           services.ModelPrediction{Available: true, Label: "Correct", Confidence: 0.91},
-				CodeBERT:        services.ModelPrediction{Available: true, Label: "Correct", Confidence: 0.87},
-				CodeClassifier:  services.ModelPrediction{Available: true, Label: "Correct", Confidence: 0.78},
-				ModelVersion:    map[string]string{"astnn": "astnn-v1", "codebert": "codebert-base-v1", "codeclassifier": "tfidf-logreg-v1"},
-				PipelineVersion: "v1",
+				OwenRAG: map[string]any{
+					"pipeline_version":         "owen-rag-v1",
+					"analysis_status":          "no_error",
+					"is_verified_ground_truth": false,
+					"labels":                   []any{},
+				},
+				ModelVersion:    map[string]string{"owen": "qwen3.5:4b", "taxonomy": "v1.0.0"},
+				PipelineVersion: "owen-rag-v1",
 				AnalysisTimeMs:  35,
 			}, nil
 		},
@@ -225,11 +228,8 @@ func TestRunAndSubmitWorkflows(t *testing.T) {
 		if i == 1 {
 			firstSubID = resp.Submission.ID
 		}
-		if resp.Analysis.ASTNN == nil || resp.Analysis.CodeBERT == nil || resp.Analysis.CodeClassifier == nil {
-			t.Fatalf("missing AI model results in submit #%d: %+v", i, resp.Analysis)
-		}
-		if resp.Analysis.ServiceStatus.Compiler != "ok" || resp.Analysis.ServiceStatus.AI != "ok" {
-			t.Fatalf("unexpected service status: %+v", resp.Analysis.ServiceStatus)
+		if resp.Analysis.ServiceStatus.Compiler != "ok" || resp.Analysis.ServiceStatus.AI != "skipped" {
+			t.Fatalf("unexpected service status (expected AI skipped on submit): %+v", resp.Analysis.ServiceStatus)
 		}
 	}
 
@@ -358,9 +358,11 @@ func TestSubmitCompileErrorAIServiceFailureTimeoutAndDBError(t *testing.T) {
 		t.Fatalf("expected compile_error status persisted, got %+v", respA.Submission)
 	}
 
-	// Case B: AI Service fails -> submission still saved with status='partial_error' and service_status.ai='error'
+	// Case B: Submit must NOT invoke AI Service even if AI is failing
+	aiCalled := false
 	failingAI := stubAIClient{
 		fn: func(ctx context.Context, req services.AIPredictRequest) (services.AIPredictResult, error) {
+			aiCalled = true
 			return services.AIPredictResult{}, fmt.Errorf("%w: connection refused", services.ErrAIServiceUnavailable)
 		},
 	}
@@ -373,20 +375,23 @@ func TestSubmitCompileErrorAIServiceFailureTimeoutAndDBError(t *testing.T) {
 		"code":       "int main(){ return 0; }",
 	}, map[string]string{"X-CSRF-Token": csrfB})
 	if r.StatusCode != http.StatusCreated {
-		t.Fatalf("expected 201 when AI fails, got %d (%s)", r.StatusCode, string(b))
+		t.Fatalf("expected 201 on submit, got %d (%s)", r.StatusCode, string(b))
+	}
+	if aiCalled {
+		t.Fatalf("Submit must NOT automatically call AI service")
 	}
 	var respB services.SubmitResponse
 	_ = json.Unmarshal(b, &respB)
-	if respB.Submission.Status != "partial_error" || respB.Analysis.ServiceStatus.AI != "error" {
-		t.Fatalf("expected partial_error + ai=error, got sub=%s ai=%s", respB.Submission.Status, respB.Analysis.ServiceStatus.AI)
+	if respB.Submission.Status != "completed" || respB.Analysis.ServiceStatus.AI != "skipped" {
+		t.Fatalf("expected completed + ai=skipped, got sub=%s ai=%s", respB.Submission.Status, respB.Analysis.ServiceStatus.AI)
 	}
 	var countB int
 	_ = dbB.QueryRow(`SELECT COUNT(1) FROM submissions`).Scan(&countB)
 	if countB != 1 {
-		t.Fatalf("expected submission preserved on AI error, got %d", countB)
+		t.Fatalf("expected submission preserved, got %d", countB)
 	}
 
-	// Case C: Compiler Timeout on Run -> 504 Gateway Timeout; on Submit -> saved with compiler='timeout'
+	// Case C: Compiler Timeout on Run -> 504 Gateway Timeout; on Submit -> saved with compiler='timeout' & status='failed'
 	timeoutComp := stubCompilerClient{
 		fn: func(ctx context.Context, req services.CompilerRequest) (services.CompilerResult, error) {
 			return services.CompilerResult{}, fmt.Errorf("%w: exceeded 15s", services.ErrCompilerTimeout)
@@ -414,8 +419,8 @@ func TestSubmitCompileErrorAIServiceFailureTimeoutAndDBError(t *testing.T) {
 	}
 	var respC services.SubmitResponse
 	_ = json.Unmarshal(b, &respC)
-	if respC.Analysis.ServiceStatus.Compiler != "timeout" || respC.Submission.Status != "partial_error" {
-		t.Fatalf("expected compiler=timeout & partial_error, got %+v", respC.Analysis.ServiceStatus)
+	if respC.Analysis.ServiceStatus.Compiler != "timeout" || respC.Submission.Status != "failed" {
+		t.Fatalf("expected compiler=timeout & failed, got status=%s compiler=%s", respC.Submission.Status, respC.Analysis.ServiceStatus.Compiler)
 	}
 
 	// Case D: Database error during Submit -> 500 Internal Server Error

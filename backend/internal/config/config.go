@@ -17,6 +17,7 @@ type Config struct {
 	SQLitePath            string
 	BackupDir             string
 	BackupInterval        time.Duration
+	BackupMaxKeep         int
 	CookieName            string
 	CSRFCookieName        string
 	CookieSecure          bool
@@ -55,6 +56,7 @@ func Load(envFile string) Config {
 		SQLitePath:              getEnv("SQLITE_PATH", "./data/code_analysis.db"),
 		BackupDir:               getEnv("BACKUP_DIR", "./backups"),
 		BackupInterval:          time.Duration(getEnvInt("BACKUP_INTERVAL_MINUTES", 60)) * time.Minute,
+		BackupMaxKeep:           getEnvInt("BACKUP_MAX_KEEP", 24),
 		CookieName:              getEnv("COOKIE_NAME", "ca_session"),
 		CSRFCookieName:          getEnv("CSRF_COOKIE_NAME", "ca_csrf"),
 		CookieSecure:            cookieSecure,
@@ -68,10 +70,10 @@ func Load(envFile string) Config {
 		RegisterRateLimitWindow: time.Duration(getEnvInt("REGISTER_RATE_LIMIT_WINDOW_SECONDS", 60)) * time.Second,
 		CompilerServiceURL:      strings.TrimRight(getEnv("COMPILER_SERVICE_URL", "http://127.0.0.1:8000"), "/"),
 		CompilerRunPath:         getEnv("COMPILER_RUN_PATH", "/api/run"),
-		CompilerTimeout:         time.Duration(getEnvInt("COMPILER_TIMEOUT_SECONDS", 15)) * time.Second,
+		CompilerTimeout:         time.Duration(getEnvInt("COMPILER_TIMEOUT_SECONDS", 45)) * time.Second,
 		AIServiceURL:            strings.TrimRight(getEnv("AI_SERVICE_URL", "http://127.0.0.1:8001"), "/"),
 		AIPredictPath:           getEnv("AI_PREDICT_PATH", "/api/models/predict"),
-		AITimeout:               time.Duration(getEnvInt("AI_TIMEOUT_SECONDS", 20)) * time.Second,
+		AITimeout:               time.Duration(getEnvInt("AI_TIMEOUT_SECONDS", 60)) * time.Second,
 		MaxCodeBytes:            getEnvInt("MAX_CODE_BYTES", 65536),
 		PipelineVersion:         getEnv("PIPELINE_VERSION", "v1"),
 	}

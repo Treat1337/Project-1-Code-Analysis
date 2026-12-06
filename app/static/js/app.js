@@ -17,8 +17,11 @@
       language: "C++",
       lastRunResult: null,
       aiLoading: false,
+      aiMode: "",
+      aiReport: null,
       aiFeedback: "",
       aiError: "",
+      aiCache: {},
       user: null,
       csrfToken: "",
       historyPage: 1,
@@ -123,6 +126,7 @@ int main() {
     }
 
     async function loadProblem(problemId) {
+      resetProblemTimer(problemId);
       state.currentProblemId = problemId;
       topProblemId.textContent = problemId;
       topProblemTitle.textContent = "Loading...";
@@ -141,15 +145,19 @@ int main() {
 
         topProblemTitle.textContent = detail.title || problemId;
 
-        // Populate test cases
+        // Populate test cases (max 3 displayed for Dataset/TestCase, no fake cases)
+        state.testCaseError = detail.test_case_error || "";
         if (detail.test_cases && detail.test_cases.length > 0) {
-          state.cases = detail.test_cases.map((c, i) => ({
+          const displayCases = detail.test_case_source === "testcase"
+            ? detail.test_cases.slice(0, 3)
+            : detail.test_cases;
+          state.cases = displayCases.map((c, i) => ({
             name: c.name || `Case ${i + 1}`,
             stdin: c.stdin || "",
             expected_stdout: c.expected_stdout || "",
           }));
         } else {
-          state.cases = [{ name: "Case 1", stdin: "", expected_stdout: "" }];
+          state.cases = [];
         }
         state.activeCaseIndex = 0;
 
@@ -160,6 +168,8 @@ int main() {
 
         // Reset execution results & AI feedback
         state.lastRunResult = null;
+        state.aiMode = "";
+        state.aiReport = null;
         state.aiFeedback = "";
         state.aiError = "";
         aiBadgeContainer.innerHTML = "";
@@ -242,21 +252,31 @@ int main() {
         .join("");
       pillsHtml += `<button class="case-pill" id="btnAddCase" title="Add Custom Test Case">+</button>`;
 
-      const cur = state.cases[state.activeCaseIndex] || { stdin: "", expected_stdout: "" };
+      if (state.cases.length === 0) {
+        consoleBody.innerHTML = `
+          <div class="case-pills-row">${pillsHtml}</div>
+          <div class="result-card error" style="margin-top: 8px;">
+            <strong>No Test Cases Available</strong>
+            <p style="margin-top: 4px; color: #ccc;">${escapeHtml(state.testCaseError || "No valid test cases found for this problem.")}</p>
+          </div>
+        `;
+      } else {
+        const cur = state.cases[state.activeCaseIndex] || { stdin: "", expected_stdout: "" };
 
-      consoleBody.innerHTML = `
-        <div class="case-pills-row">${pillsHtml}</div>
-        <div class="case-grid">
-          <div class="field-group">
-            <label class="field-label">Input</label>
-            <textarea class="field-textarea" id="caseInput">${escapeHtml(cur.stdin)}</textarea>
+        consoleBody.innerHTML = `
+          <div class="case-pills-row">${pillsHtml}</div>
+          <div class="case-grid">
+            <div class="field-group">
+              <label class="field-label">Input</label>
+              <textarea class="field-textarea" id="caseInput">${escapeHtml(cur.stdin)}</textarea>
+            </div>
+            <div class="field-group">
+              <label class="field-label">Expected Output</label>
+              <textarea class="field-textarea" id="caseExpected">${escapeHtml(cur.expected_stdout)}</textarea>
+            </div>
           </div>
-          <div class="field-group">
-            <label class="field-label">Expected Output</label>
-            <textarea class="field-textarea" id="caseExpected">${escapeHtml(cur.expected_stdout)}</textarea>
-          </div>
-        </div>
-      `;
+        `;
+      }
 
       // Event handlers for case pills
       consoleBody.querySelectorAll("[data-case-index]").forEach((btn) => {
@@ -282,16 +302,20 @@ int main() {
       // Realtime input updating
       const inEl = document.getElementById("caseInput");
       const outEl = document.getElementById("caseExpected");
-      inEl.addEventListener("input", () => {
-        if (state.cases[state.activeCaseIndex]) {
-          state.cases[state.activeCaseIndex].stdin = inEl.value;
-        }
-      });
-      outEl.addEventListener("input", () => {
-        if (state.cases[state.activeCaseIndex]) {
-          state.cases[state.activeCaseIndex].expected_stdout = outEl.value;
-        }
-      });
+      if (inEl) {
+        inEl.addEventListener("input", () => {
+          if (state.cases[state.activeCaseIndex]) {
+            state.cases[state.activeCaseIndex].stdin = inEl.value;
+          }
+        });
+      }
+      if (outEl) {
+        outEl.addEventListener("input", () => {
+          if (state.cases[state.activeCaseIndex]) {
+            state.cases[state.activeCaseIndex].expected_stdout = outEl.value;
+          }
+        });
+      }
     }
 
     function saveCurrentCaseInputs() {
@@ -359,17 +383,16 @@ int main() {
         `;
       }
 
-      let aiActionHtml = "";
-      if (verdict !== "Accepted") {
-        aiActionHtml = `
-          <div style="margin-top: 12px; display: flex; align-items: center; justify-content: space-between; padding-top: 10px; border-top: 1px solid #333;">
-            <span style="color: #ffa116; font-size: 12px;">AI analysis in progress...</span>
-            <button class="btn btn-run" id="btnGoToAI" style="height: 28px; padding: 0 10px; font-size: 12px;">
-              View AI Feedback →
-            </button>
-          </div>
-        `;
-      }
+      let aiActionHtml = `
+        <div style="margin-top: 12px; display: flex; align-items: center; justify-content: space-between; padding-top: 10px; border-top: 1px solid #333; gap: 8px; flex-wrap: wrap;">
+          <span style="color: var(--text-muted); font-size: 12px;">
+            ${verdict === "Accepted" ? "Code passed! You can optionally analyze potential edge cases or optimize code." : "Want AI to analyze the root cause with Owen + RAG?"}
+          </span>
+          <button class="btn" id="btnGoToAI" style="height: 28px; padding: 0 10px; font-size: 12px; border-color: rgba(59,130,246,0.55); color: #93c5fd;">
+            ✦ AI Analysis →
+          </button>
+        </div>
+      `;
 
       consoleBody.innerHTML = `
         <div class="result-card ${toneClass}">
@@ -391,65 +414,157 @@ int main() {
       }
     }
 
+    function renderAiModeHeader() {
+      const isAccepted = state.lastRunResult?.verdict === "Accepted";
+      const modeNames = {
+        error_analysis: "Error Analysis (Owen + Label RAG)",
+        potential_issues: "Analyze Potential Issues (Edge Cases)",
+        optimize: "Optimize Code (Complexity & Best Practices)",
+      };
+      const activeBadge = state.aiMode
+        ? `<span class="badge badge-blue">${escapeHtml(modeNames[state.aiMode] || state.aiMode)}</span>`
+        : "";
+
+      if (isAccepted) {
+        return `
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px; padding-bottom:8px; border-bottom:1px solid #2b2b2b;">
+            <span class="status-pill ok">Accepted</span>
+            ${activeBadge}
+            <div style="margin-left:auto; display:flex; gap:6px; flex-wrap:wrap;">
+              <button class="btn" id="btnAiPotentialIssues" style="height:28px; font-size:12px;" ${state.aiLoading ? "disabled" : ""}>Analyze Potential Issues</button>
+              <button class="btn btn-run" id="btnAiOptimize" style="height:28px; font-size:12px;" ${state.aiLoading ? "disabled" : ""}>Optimize Code</button>
+            </div>
+          </div>
+        `;
+      }
+      return `
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px; padding-bottom:8px; border-bottom:1px solid #2b2b2b;">
+          ${activeBadge}
+          <div style="margin-left:auto; display:flex; gap:6px;">
+            <button class="btn btn-run" id="btnAiErrorAnalysis" style="height:28px; font-size:12px;" ${state.aiLoading ? "disabled" : ""}>✦ Analyze Error (Owen + RAG)</button>
+          </div>
+        </div>
+      `;
+    }
+
+    function bindAiModeButtons() {
+      document.getElementById("btnAiPotentialIssues")?.addEventListener("click", () => triggerAIFeedback("potential_issues", true));
+      document.getElementById("btnAiOptimize")?.addEventListener("click", () => triggerAIFeedback("optimize", true));
+      document.getElementById("btnAiErrorAnalysis")?.addEventListener("click", () => triggerAIFeedback("error_analysis", true));
+    }
+
+    function renderOptimizationReportHtml(rep) {
+      const opps = Array.isArray(rep.optimization_opportunities) ? rep.optimization_opportunities : [];
+      const optCodeHtml = rep.optimized_code
+        ? `<div style="margin-top:8px;"><strong>8. Code sau tối ưu:</strong><pre class="solution-code-block" style="margin-top:4px;"><code>${highlightCpp(rep.optimized_code)}</code></pre></div>`
+        : `<div style="margin-top:8px; color:var(--green);"><strong>8. Code sau tối ưu:</strong> Code hiện tại đã tối ưu phù hợp với ràng buộc, không cần viết lại.</div>`;
+      return `
+        <div class="stat-box" style="font-size:12.5px; line-height:1.55;">
+          <div><strong>1. Đánh giá code hiện tại:</strong> ${escapeHtml(rep.current_assessment || "—")}</div>
+          <div style="margin-top:6px;"><strong>2. Time Complexity hiện tại:</strong> <code>${escapeHtml(rep.current_time_complexity || "—")}</code></div>
+          <div style="margin-top:4px;"><strong>3. Space Complexity hiện tại:</strong> <code>${escapeHtml(rep.current_space_complexity || "—")}</code></div>
+          <div style="margin-top:6px;"><strong>4. Những điểm có thể tối ưu:</strong>
+            ${opps.length ? `<ul style="margin:4px 0 0 18px;">${opps.map((o) => `<li>${escapeHtml(o)}</li>`).join("")}</ul>` : "Không có điểm cần tối ưu đáng kể."}
+          </div>
+          <div style="margin-top:6px;"><strong>5. Giải pháp đề xuất:</strong> ${escapeHtml(rep.proposed_solution || "—")}</div>
+          <div style="margin-top:6px;"><strong>6. Time Complexity sau tối ưu:</strong> <code>${escapeHtml(rep.optimized_time_complexity || "—")}</code></div>
+          <div style="margin-top:4px;"><strong>7. Space Complexity sau tối ưu:</strong> <code>${escapeHtml(rep.optimized_space_complexity || "—")}</code></div>
+          ${optCodeHtml}
+        </div>
+      `;
+    }
+
+    function renderPotentialIssuesReportHtml(rep) {
+      const issues = Array.isArray(rep.potential_issues) ? rep.potential_issues : [];
+      const listHtml = issues.length
+        ? issues.map((it) => `
+            <div class="stat-box" style="margin-top:8px; font-size:12.5px;">
+              <div style="display:flex; justify-content:space-between; align-items:center;">
+                <strong>${escapeHtml(it.title || it.category || "Potential Issue")}</strong>
+                <span class="status-pill warn">${escapeHtml(it.risk_level || "medium")}</span>
+              </div>
+              <div style="margin-top:4px;"><strong>Trigger Case:</strong> <code>${escapeHtml(it.trigger_case || "—")}</code></div>
+              <div style="margin-top:4px;"><strong>Explanation:</strong> ${escapeHtml(it.explanation || "—")}</div>
+              <div style="margin-top:4px; color:var(--green);"><strong>Mitigation:</strong> ${escapeHtml(it.mitigation || "—")}</div>
+            </div>
+          `).join("")
+        : `<div class="stat-box" style="margin-top:8px; color:var(--green);">Không phát hiện trường hợp biên nguy hiểm nào chưa được xử lý.</div>`;
+      return `
+        <div style="font-size:13px; margin-bottom:6px;"><strong>Đánh giá tổng quan:</strong> ${escapeHtml(rep.overall_assessment || "—")}</div>
+        ${listHtml}
+      `;
+    }
+
     function renderAITab() {
+      const headerHtml = renderAiModeHeader();
       if (state.aiLoading) {
+        const modeLabel = state.aiMode === "optimize"
+          ? "Optimizing code (Complexity & Best Practices)..."
+          : state.aiMode === "potential_issues"
+            ? "Analyzing potential edge cases..."
+            : "Analyzing errors with Owen + Label-based RAG...";
         consoleBody.innerHTML = `
           <div class="ai-card">
+            ${headerHtml}
             <div class="ai-header-bar">
               <div class="spinner"></div>
-              <span class="ai-header-title">Analyzing code with AI...</span>
+              <span class="ai-header-title">${escapeHtml(modeLabel)}</span>
             </div>
             <div class="skeleton-bar" style="width: 85%;"></div>
             <div class="skeleton-bar" style="width: 95%;"></div>
             <div class="skeleton-bar" style="width: 70%;"></div>
           </div>
         `;
+        bindAiModeButtons();
         return;
       }
 
       if (state.aiError) {
         consoleBody.innerHTML = `
           <div class="ai-card" style="border-left: 3px solid var(--red);">
+            ${headerHtml}
             <div class="ai-header-bar">
-              <span class="ai-header-title" style="color: var(--red);">AI Feedback Unavailable</span>
+              <span class="ai-header-title" style="color: var(--red);">AI Analysis Failed</span>
               <button class="btn btn-run" id="btnRetryAI" style="margin-left: auto; height: 26px; font-size: 11px;">↺ Retry</button>
             </div>
             <p style="color: #ff9999; margin-bottom: 8px;">${escapeHtml(state.aiError)}</p>
-            <div style="background: #141414; padding: 8px; border-radius: 4px; font-size: 12px; color: #aaa;">
-              <strong>Troubleshooting:</strong>
-              <ul style="margin: 6px 0 0 18px;">
-                <li>Make sure Ollama is running (<code>ollama serve</code>)</li>
-                <li>Verify the AI service is ready and reachable</li>
-                <li>Check endpoints at <a href="http://127.0.0.1:11434/api/tags" target="_blank" style="color: var(--blue);">http://127.0.0.1:11434/api/tags</a></li>
-              </ul>
-            </div>
           </div>
         `;
-        document.getElementById("btnRetryAI").addEventListener("click", triggerAIFeedback);
+        bindAiModeButtons();
+        document.getElementById("btnRetryAI")?.addEventListener("click", () => triggerAIFeedback(state.aiMode || undefined, true));
         return;
       }
 
-      if (state.aiFeedback) {
+      if (state.aiReport) {
+        const rep = state.aiReport;
+        let bodyHtml = "";
+        if (rep.analysis_mode === "optimize") {
+          bodyHtml = renderOptimizationReportHtml(rep);
+        } else if (rep.analysis_mode === "potential_issues") {
+          bodyHtml = renderPotentialIssuesReportHtml(rep);
+        } else {
+          bodyHtml = renderOwenRagReportHtml(rep);
+        }
         consoleBody.innerHTML = `
           <div class="ai-card">
-            <div class="ai-header-bar">
-              <span class="ai-header-title">AI Feedback</span>
-              <button class="btn btn-run" id="btnReanalyzeAI" style="margin-left: auto; height: 26px; font-size: 11px;">↻ Re-analyze</button>
-            </div>
-            <div class="ai-markdown">${renderMarkdown(state.aiFeedback)}</div>
+            ${headerHtml}
+            <div style="font-size:11.5px; color:var(--green); margin-bottom:8px;">✓ Phân tích hoàn thành (${rep.analysis_time_ms ?? 0} ms)</div>
+            ${bodyHtml}
           </div>
         `;
-        document.getElementById("btnReanalyzeAI").addEventListener("click", triggerAIFeedback);
+        bindAiModeButtons();
         return;
       }
 
       consoleBody.innerHTML = `
-        <div class="ai-card" style="text-align: center; padding: 24px;">
-          <p style="color: var(--text-muted); margin-bottom: 12px;">No errors detected yet. Run or submit code to receive automated AI feedback when a testcase fails.</p>
-          <button class="btn btn-run" id="btnManualAI">Ask AI to Review Code</button>
+        <div class="ai-card" style="padding: 16px;">
+          ${headerHtml}
+          <p style="color: var(--text-muted); text-align: center; margin-top: 8px;">
+            Nhấn <strong>✦ AI Analysis</strong> hoặc chọn chế độ phân tích ở trên để bắt đầu. AI không tự động chạy khi Submit để tiết kiệm quota.
+          </p>
         </div>
       `;
-      document.getElementById("btnManualAI")?.addEventListener("click", triggerAIFeedback);
+      bindAiModeButtons();
     }
 
     function switchConsoleTab(tabKey) {
@@ -553,14 +668,9 @@ int main() {
           };
         }
 
-        if (state.lastRunResult.verdict !== "Accepted") {
-          aiBadgeContainer.innerHTML = `<span class="ai-badge-dot">!</span>`;
-          switchConsoleTab("ai");
-          triggerAIFeedback();
-        } else {
-          switchConsoleTab("result");
-          aiBadgeContainer.innerHTML = "";
-        }
+        // Submit ONLY grades & saves history — never auto-calls AI
+        switchConsoleTab("result");
+        aiBadgeContainer.innerHTML = "";
       } catch (err) {
         state.lastRunResult = {
           verdict: "Runtime Error",
@@ -569,9 +679,7 @@ int main() {
           stderr: String(err.message || err),
           duration_ms: 0,
         };
-        switchConsoleTab("ai");
-        aiBadgeContainer.innerHTML = `<span class="ai-badge-dot">!</span>`;
-        triggerAIFeedback();
+        switchConsoleTab("result");
       } finally {
         activeBtns.forEach((b, i) => {
           b.innerHTML = originalTexts[i];
@@ -580,34 +688,53 @@ int main() {
       }
     }
 
-    async function triggerAIFeedback() {
-      state.aiLoading = true;
-      state.aiFeedback = "";
+    async function triggerAIFeedback(requestedMode, forceRefresh = false) {
+      if (state.aiLoading) return; // Prevent duplicate concurrent requests
+
+      const codeText = codeEditor.value || "";
+      if (!codeText.trim()) {
+        state.aiError = "Vui lòng nhập mã nguồn hợp lệ trước khi phân tích AI.";
+        switchConsoleTab("ai");
+        return;
+      }
+
+      const verdict = state.lastRunResult?.verdict || "";
+      const isAccepted = verdict === "Accepted";
+      const mode = requestedMode || (isAccepted ? "potential_issues" : "error_analysis");
+      const subId = state.lastSubmissionAnalysis?.submission?.id || "unsaved";
+      const cacheKey = `${state.currentProblemId}::${subId}::${mode}::${codeText.length}::${codeText.slice(0, 64)}`;
+
+      state.aiMode = mode;
       state.aiError = "";
 
-      // Switch to AI Feedback tab so user sees loading state
+      if (!forceRefresh && state.aiCache[cacheKey]) {
+        state.aiReport = state.aiCache[cacheKey];
+        switchConsoleTab("ai");
+        return;
+      }
+
+      state.aiLoading = true;
+      state.aiReport = null;
+      const aiBtn = document.getElementById("btnAiAnalysis");
+      if (aiBtn) aiBtn.disabled = true;
       switchConsoleTab("ai");
 
       const curCase = state.cases[state.activeCaseIndex] || {};
-      const failingInput = state.lastRunResult?.failing_input || curCase.stdin || "";
-      const actualOut = state.lastRunResult?.actual_output || "";
-      const expectedOut = state.lastRunResult?.expected_output || curCase.expected_stdout || "";
       const stderr = state.lastRunResult?.stderr || "";
-      const verdict = state.lastRunResult?.verdict || "Wrong Answer";
 
       try {
         const payload = {
+          code: codeText,
+          problem_id: state.currentProblemId,
+          compiler_message: stderr,
           problem_description: state.problemDetail?.plain_text || state.problemDetail?.html || "",
-          code: codeEditor.value,
+          sample_input: curCase.stdin || "",
+          sample_output: curCase.expected_stdout || "",
+          analysis_mode: mode,
           verdict: verdict,
-          failing_input: failingInput,
-          actual_output: actualOut,
-          expected_output: expectedOut,
-          stderr: stderr,
-          language: state.language,
         };
 
-        const res = await fetch(`${API_BASE}/api/ai-feedback`, {
+        const res = await fetch(`${API_BASE}/api/analysis/owen-rag`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
@@ -615,22 +742,29 @@ int main() {
 
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
-
-        if (data.available) {
-          state.aiFeedback = data.response || "No feedback generated.";
-        } else {
-          state.aiError = `${data.error || "Failed to get AI feedback."} ${data.detail || ""}`;
+        if (data.analysis_status === "error" || data.error) {
+          throw new Error(data.error || data.overall_assessment || "Owen AI unavailable");
         }
+        state.aiReport = data;
+        state.aiCache[cacheKey] = data;
       } catch (err) {
-        state.aiError = `Error reaching AI tutor proxy: ${err.message}`;
+        state.aiError = `Lỗi gọi AI Analysis: ${err.message}`;
       } finally {
         state.aiLoading = false;
+        if (aiBtn) aiBtn.disabled = false;
         renderAITab();
       }
     }
 
     document.getElementById("btnRun")?.addEventListener("click", () => runCode(false));
     document.getElementById("btnSubmit")?.addEventListener("click", () => runCode(true));
+    document.getElementById("btnAiAnalysis")?.addEventListener("click", () => {
+      if (state.lastRunResult?.verdict === "Accepted") {
+        switchConsoleTab("ai");
+      } else {
+        triggerAIFeedback("error_analysis", false);
+      }
+    });
 
     // -------------------------------------------------------------------------
     // Navigation & Random Problem Logic
@@ -816,15 +950,37 @@ int main() {
     });
 
     // -------------------------------------------------------------------------
-    // Elapsed Timer
+    // Elapsed Timer (resets cleanly whenever Problem ID changes)
     // -------------------------------------------------------------------------
     let elapsedSeconds = 0;
-    setInterval(() => {
-      elapsedSeconds++;
+    let timerIntervalId = null;
+    let timerProblemId = null;
+
+    function renderTimerDisplay() {
       const m = String(Math.floor(elapsedSeconds / 60)).padStart(2, "0");
       const s = String(elapsedSeconds % 60).padStart(2, "0");
-      document.getElementById("topTimer").textContent = `${m}:${s}`;
-    }, 1000);
+      const el = document.getElementById("topTimer");
+      if (el) el.textContent = `${m}:${s}`;
+    }
+
+    function resetProblemTimer(problemId) {
+      if (problemId && problemId === timerProblemId && timerIntervalId !== null) {
+        return; // Same problem — do not reset on tab/modal switch
+      }
+      if (timerIntervalId !== null) {
+        clearInterval(timerIntervalId);
+        timerIntervalId = null;
+      }
+      timerProblemId = problemId || null;
+      elapsedSeconds = 0;
+      renderTimerDisplay();
+      timerIntervalId = setInterval(() => {
+        elapsedSeconds++;
+        renderTimerDisplay();
+      }, 1000);
+    }
+
+    window.resetProblemTimer = resetProblemTimer;
 
     // -------------------------------------------------------------------------
     // Authentication, Account, Submission History & Detail Logic
@@ -963,8 +1119,33 @@ int main() {
     function statusPillClass(status) {
       const s = String(status || "").toLowerCase();
       if (s === "completed" || s === "accepted" || s === "success") return "ok";
-      if (s === "compile_error" || s === "failed" || s === "error") return "err";
+      if (
+        s === "compile_error" ||
+        s === "compilation error" ||
+        s === "wrong answer" ||
+        s === "runtime error" ||
+        s === "empty output" ||
+        s === "failed" ||
+        s === "error"
+      ) return "err";
       return "warn";
+    }
+
+    function extractSubmissionVerdict(sub) {
+      let analysis = {};
+      if (sub && sub.analysis_result) {
+        try {
+          analysis = typeof sub.analysis_result === "string"
+            ? JSON.parse(sub.analysis_result)
+            : sub.analysis_result;
+        } catch (_) {}
+      }
+      const comp = analysis.compiler || {};
+      if (comp.verdict) return comp.verdict;
+      if (sub?.compile_status === "compile_error" || sub?.status === "compile_error") {
+        return "Compilation Error";
+      }
+      return sub?.status || "Unknown";
     }
 
     async function loadAccountPage() {
@@ -990,6 +1171,7 @@ int main() {
       } catch (_) {}
 
       await loadSubmissionHistory();
+      await initAdminSection();
     }
 
     async function loadSubmissionHistory() {
@@ -1042,35 +1224,73 @@ int main() {
         return;
       }
 
-      tbody.innerHTML = items.map((s) => `
-        <tr>
-          <td>#${s.id}</td>
-          <td><span class="prob-id-badge">${escapeHtml(s.problem_id || "")}</span></td>
-          <td>${escapeHtml(formatDateTime(s.created_at))}</td>
-          <td><span class="status-pill ${statusPillClass(s.status)}">${escapeHtml(s.status)}</span></td>
-          <td>${escapeHtml(s.compile_status || "—")}</td>
-          <td><button class="btn" onclick="window.location.hash='#submission/${s.id}'" style="height: 28px; font-size: 12px;">View Detail</button></td>
-        </tr>
-      `).join("");
+      tbody.innerHTML = items.map((s) => {
+        const verdict = extractSubmissionVerdict(s);
+        const compileAndPipe = `${s.compile_status || "—"} (${s.status || "—"})`;
+        return `
+          <tr>
+            <td>#${s.id}</td>
+            <td><span class="prob-id-badge">${escapeHtml(s.problem_id || "")}</span></td>
+            <td>${escapeHtml(formatDateTime(s.created_at))}</td>
+            <td><span class="status-pill ${statusPillClass(verdict)}">${escapeHtml(verdict)}</span></td>
+            <td style="font-size: 12px; color: var(--text-secondary);">${escapeHtml(compileAndPipe)}</td>
+            <td><button class="btn" onclick="window.location.hash='#submission/${s.id}'" style="height: 28px; font-size: 12px;">View Detail</button></td>
+          </tr>
+        `;
+      }).join("");
     }
 
-    function renderModelCard(title, modelObj) {
-      if (!modelObj) {
-        return `<div class="stat-box"><div class="stat-label">${escapeHtml(title)}</div><div style="color: var(--text-muted); font-size: 13px;">Unavailable</div></div>`;
+    function renderOwenRagReportHtml(report) {
+      if (!report || typeof report !== "object") {
+        return `<div style="color: var(--text-muted); font-size: 13px;">Owen + RAG report unavailable.</div>`;
       }
-      if (!modelObj.available) {
-        return `<div class="stat-box"><div class="stat-label">${escapeHtml(title)}</div><div style="color: var(--text-muted); font-size: 12.5px;">${escapeHtml(modelObj.reason || "Not available")}</div></div>`;
-      }
-      const pct = typeof modelObj.confidence === "number" ? `${(modelObj.confidence * 100).toFixed(1)}%` : "—";
-      const cls = String(modelObj.label || "").toLowerCase() === "correct" ? "ok" : "warn";
+      const labels = Array.isArray(report.labels) ? report.labels : [];
+      const certaintyLabel = {
+        confirmed_by_owen: { text: "Xác nhận bởi Owen (chưa admin duyệt)", cls: "warn" },
+        probable_error: { text: "Có khả năng xảy ra", cls: "warn" },
+        potential_issue: { text: "Vấn đề tiềm ẩn", cls: "ok" },
+        insufficient_evidence: { text: "Chưa đủ bằng chứng", cls: "" },
+      };
+
+      const labelsHtml = labels.length
+        ? labels.map((lbl) => {
+            const cInfo = certaintyLabel[lbl.certainty_level] || { text: lbl.certainty_level || "Unverified", cls: "warn" };
+            const linesStr = Array.isArray(lbl.suspected_lines) && lbl.suspected_lines.length
+              ? `Lines: ${lbl.suspected_lines.join(", ")}`
+              : "Lines: N/A";
+            const refs = Array.isArray(lbl.rag_references) ? lbl.rag_references : [];
+            const refsHtml = refs.length
+              ? `<div style="margin-top:6px; padding:6px 8px; background:#141414; border-radius:4px; font-size:12px;">
+                  <strong>RAG References (${escapeHtml(lbl.label_id)}):</strong>
+                  <ul style="margin:4px 0 0 16px;">
+                    ${refs.map((r) => `<li><code>${escapeHtml(r.filename)}</code> (score ${r.score}): ${escapeHtml(String(r.content || "").slice(0, 180))}...</li>`).join("")}
+                  </ul>
+                </div>`
+              : "";
+            return `
+              <div class="stat-box" style="margin-bottom: 10px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+                  <strong>${escapeHtml(lbl.name_vi || lbl.label_id)} (<code>${escapeHtml(lbl.label_id)}</code>)</strong>
+                  <div style="display:flex; gap:6px; align-items:center;">
+                    <span class="status-pill ${cInfo.cls}">${escapeHtml(cInfo.text)}</span>
+                    <span style="font-size:12px; color:var(--text-muted);">${escapeHtml(linesStr)}</span>
+                  </div>
+                </div>
+                <div style="margin-top:6px; font-size:12.5px;"><strong>Evidence:</strong> ${escapeHtml(lbl.evidence || "—")}</div>
+                <div style="margin-top:4px; font-size:12.5px;"><strong>Explanation:</strong> ${escapeHtml(lbl.explanation || "—")}</div>
+                <div style="margin-top:4px; font-size:12.5px; color:var(--green);"><strong>Suggested Fix:</strong> ${escapeHtml(lbl.suggested_fix || "—")}</div>
+                ${refsHtml}
+              </div>
+            `;
+          }).join("")
+        : `<div style="color: var(--text-muted);">No error labels detected.</div>`;
+
       return `
-        <div class="stat-box">
-          <div class="stat-label">${escapeHtml(title)}</div>
-          <div style="display:flex; align-items:center; justify-content:space-between; margin-top:4px;">
-            <span class="status-pill ${cls}">${escapeHtml(modelObj.label || "Unknown")}</span>
-            <span style="font-size: 14px; font-weight: 600;">${pct}</span>
-          </div>
+        <div style="margin-bottom:10px; font-size:13px;">
+          <div><strong>Status:</strong> <code>${escapeHtml(report.analysis_status || "unknown")}</code> | <strong>Verified Ground Truth:</strong> ${report.is_verified_ground_truth ? "Yes" : "No (Owen Automated Prediction)"}</div>
+          <div style="margin-top:4px;"><strong>Overall Assessment:</strong> ${escapeHtml(report.overall_assessment || "—")}</div>
         </div>
+        ${labelsHtml}
       `;
     }
 
@@ -1118,18 +1338,13 @@ int main() {
 
         const mv = analysis.model_version || {};
         const mvText = [
-          mv.astnn ? `ASTNN: ${mv.astnn}` : "",
-          mv.codebert ? `CodeBERT: ${mv.codebert}` : "",
-          mv.codeclassifier ? `Classifier: ${mv.codeclassifier}` : "",
+          mv.owen ? `Owen: ${mv.owen}` : "",
+          mv.taxonomy ? `Taxonomy: ${mv.taxonomy}` : "",
           analysis.pipeline_version ? `Pipeline: ${analysis.pipeline_version}` : "",
         ].filter(Boolean).join(" | ");
         document.getElementById("detailModelVersions").textContent = mvText || (sub.model_version || "");
 
-        document.getElementById("detailModelsGrid").innerHTML = [
-          renderModelCard("ASTNN", analysis.astnn),
-          renderModelCard("CodeBERT", analysis.codebert),
-          renderModelCard("CodeClassifier", analysis.codeclassifier),
-        ].join("");
+        document.getElementById("detailModelsGrid").innerHTML = renderOwenRagReportHtml(analysis.owen_rag);
 
         const errCard = document.getElementById("detailErrorSummaryCard");
         if (sub.error_summary) {
@@ -1325,6 +1540,266 @@ int main() {
     document.getElementById("btnHistNext").addEventListener("click", () => {
       state.historyPage++; loadSubmissionHistory();
     });
+
+    // -------------------------------------------------------------------------
+    // Admin: Error Taxonomy, Verification & Label-based RAG Management
+    // -------------------------------------------------------------------------
+    let adminInitialized = false;
+    let adminLabelsCache = [];
+    let selectedAdminLabelId = "";
+
+    async function adminFetch(path, options = {}) {
+      return fetch(`${API_BASE}${path}`, {
+        ...options,
+        credentials: "include",
+      });
+    }
+
+    async function initAdminSection() {
+      const section = document.getElementById("adminManagementSection");
+      if (!section) return;
+      if (!state.user || String(state.user.role || "user").toLowerCase() !== "admin") {
+        section.style.display = "none";
+        return;
+      }
+      section.style.display = "block";
+
+      if (!adminInitialized) {
+        adminInitialized = true;
+        document.getElementById("btnAdminTabLabels")?.addEventListener("click", () => {
+          document.getElementById("adminLabelsPanel").style.display = "block";
+          document.getElementById("adminVerifyPanel").style.display = "none";
+        });
+        document.getElementById("btnAdminTabVerify")?.addEventListener("click", () => {
+          document.getElementById("adminLabelsPanel").style.display = "none";
+          document.getElementById("adminVerifyPanel").style.display = "block";
+          loadAdminAnnotations();
+        });
+        document.getElementById("btnAdminRefreshLabels")?.addEventListener("click", loadAdminLabels);
+        document.getElementById("adminLabelSearch")?.addEventListener("input", renderAdminLabelsTable);
+        document.getElementById("btnAdminRagSearch")?.addEventListener("click", () => {
+          if (selectedAdminLabelId) loadAdminRagDocs(selectedAdminLabelId);
+        });
+        document.getElementById("btnAdminRagUpload")?.addEventListener("click", uploadAdminRagFile);
+        document.getElementById("btnAdminRagCreateText")?.addEventListener("click", createAdminRagTextDoc);
+        document.getElementById("btnAdminRefreshAnnotations")?.addEventListener("click", loadAdminAnnotations);
+        document.getElementById("adminVerifyStatusFilter")?.addEventListener("change", loadAdminAnnotations);
+        document.getElementById("btnAdminExportVerified")?.addEventListener("click", exportAdminVerified);
+      }
+      await loadAdminLabels();
+    }
+
+    async function loadAdminLabels() {
+      const alertEl = document.getElementById("adminAlert");
+      try {
+        const res = await adminFetch("/api/taxonomy/labels");
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        adminLabelsCache = data.labels || [];
+        renderAdminLabelsTable();
+      } catch (err) {
+        showAlert(alertEl, "error", `Failed to load taxonomy labels: ${err.message}`);
+      }
+    }
+
+    function renderAdminLabelsTable() {
+      const tbody = document.getElementById("adminLabelsTableBody");
+      const q = (document.getElementById("adminLabelSearch")?.value || "").trim().toLowerCase();
+      const filtered = adminLabelsCache.filter((l) =>
+        !q ||
+        l.label_id.toLowerCase().includes(q) ||
+        l.name_vi.toLowerCase().includes(q) ||
+        l.name_en.toLowerCase().includes(q)
+      );
+      tbody.innerHTML = filtered.map((l) => `
+        <tr>
+          <td><code>${escapeHtml(l.label_id)}</code></td>
+          <td>${escapeHtml(l.name_vi)}</td>
+          <td>${escapeHtml(l.name_en)}</td>
+          <td>${l.doc_count ?? 0}</td>
+          <td>${l.verified_count ?? 0}</td>
+          <td><span class="status-pill ${l.is_active ? "ok" : "warn"}">${l.is_active ? "Active" : "Inactive"}</span></td>
+          <td><button class="btn" data-select-label="${escapeHtml(l.label_id)}" style="height:26px; font-size:11px;">Manage RAG</button></td>
+        </tr>
+      `).join("");
+
+      tbody.querySelectorAll("[data-select-label]").forEach((btn) => {
+        btn.addEventListener("click", () => selectAdminLabel(btn.dataset.selectLabel));
+      });
+    }
+
+    async function selectAdminLabel(labelId) {
+      selectedAdminLabelId = labelId;
+      const box = document.getElementById("adminLabelDetailBox");
+      const alertEl = document.getElementById("adminAlert");
+      try {
+        const res = await adminFetch(`/api/taxonomy/labels/${encodeURIComponent(labelId)}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const lbl = data.label;
+        box.style.display = "block";
+        document.getElementById("adminSelectedLabelTitle").textContent = `${lbl.label_id} — ${lbl.name_vi} (${lbl.name_en})`;
+        document.getElementById("adminSelectedLabelGroup").textContent = lbl.group_name || "Taxonomy";
+        document.getElementById("adminSelectedLabelInfo").innerHTML = `
+          <div><strong>Mô tả:</strong> ${escapeHtml(lbl.description)}</div>
+          <div style="margin-top:4px;"><strong>Điều kiện nhận diện:</strong> ${escapeHtml(lbl.detection_criteria)}</div>
+          <div style="margin-top:4px;"><strong>Hướng dẫn sửa:</strong> ${escapeHtml(lbl.fix_guide)}</div>
+        `;
+        renderAdminRagDocs(data.documents || []);
+      } catch (err) {
+        showAlert(alertEl, "error", `Failed to load label details: ${err.message}`);
+      }
+    }
+
+    async function loadAdminRagDocs(labelId) {
+      const q = document.getElementById("adminRagSearch")?.value || "";
+      const res = await adminFetch(`/api/admin/rag/documents?label_id=${encodeURIComponent(labelId)}&q=${encodeURIComponent(q)}`);
+      if (res.ok) {
+        const data = await res.json();
+        renderAdminRagDocs(data.documents || []);
+      }
+    }
+
+    function renderAdminRagDocs(docs) {
+      const container = document.getElementById("adminRagDocsList");
+      if (!docs.length) {
+        container.innerHTML = `<div style="color:var(--text-muted); font-size:12.5px;">No RAG documents found for this label.</div>`;
+        return;
+      }
+      container.innerHTML = docs.map((d) => `
+        <div class="stat-box" style="padding: 10px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+            <div>
+              <strong>${escapeHtml(d.filename)}</strong>
+              <span class="badge badge-blue" style="margin-left:6px;">v${d.document_version}</span>
+              <span class="status-pill ok" style="margin-left:4px;">${escapeHtml(d.indexing_status)} (${d.chunk_count} chunks)</span>
+            </div>
+            <button class="btn" data-delete-doc="${escapeHtml(d.document_id)}" style="height:26px; font-size:11px; color:var(--red);">Delete</button>
+          </div>
+          <pre class="code-readonly" style="margin-top:6px; max-height:110px; overflow:auto; font-size:11.5px;">${escapeHtml(d.content)}</pre>
+        </div>
+      `).join("");
+
+      container.querySelectorAll("[data-delete-doc]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const res = await adminFetch(`/api/admin/rag/documents/${encodeURIComponent(btn.dataset.deleteDoc)}`, { method: "DELETE" });
+          if (res.ok && selectedAdminLabelId) {
+            await loadAdminRagDocs(selectedAdminLabelId);
+            await loadAdminLabels();
+          }
+        });
+      });
+    }
+
+    async function uploadAdminRagFile() {
+      const alertEl = document.getElementById("adminAlert");
+      const fileEl = document.getElementById("adminRagFileInput");
+      if (!selectedAdminLabelId || !fileEl.files.length) {
+        showAlert(alertEl, "error", "Select a label and choose a file (.txt, .md, .docx, .pdf) first.");
+        return;
+      }
+      const fd = new FormData();
+      fd.append("label_id", selectedAdminLabelId);
+      fd.append("file", fileEl.files[0]);
+      const res = await adminFetch("/api/admin/rag/documents/upload", { method: "POST", body: fd });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showAlert(alertEl, "error", data.detail || `Upload failed (${res.status})`);
+        return;
+      }
+      fileEl.value = "";
+      showAlert(alertEl, "success", `Uploaded & indexed ${data.document?.filename} (${data.document?.chunk_count} chunks).`);
+      await loadAdminRagDocs(selectedAdminLabelId);
+      await loadAdminLabels();
+    }
+
+    async function createAdminRagTextDoc() {
+      const alertEl = document.getElementById("adminAlert");
+      const filename = document.getElementById("adminRagDocFilename").value.trim();
+      const content = document.getElementById("adminRagDocContent").value.trim();
+      if (!selectedAdminLabelId || !filename || !content) {
+        showAlert(alertEl, "error", "Select a label and enter filename + content.");
+        return;
+      }
+      const res = await adminFetch("/api/admin/rag/documents", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ label_id: selectedAdminLabelId, filename, file_type: "md", content }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showAlert(alertEl, "error", data.detail || `Failed (${res.status})`);
+        return;
+      }
+      document.getElementById("adminRagDocFilename").value = "";
+      document.getElementById("adminRagDocContent").value = "";
+      showAlert(alertEl, "success", `Saved & indexed ${filename}.`);
+      await loadAdminRagDocs(selectedAdminLabelId);
+      await loadAdminLabels();
+    }
+
+    async function loadAdminAnnotations() {
+      const alertEl = document.getElementById("adminAlert");
+      const listEl = document.getElementById("adminVerifyList");
+      const status = document.getElementById("adminVerifyStatusFilter")?.value || "";
+      const res = await adminFetch(`/api/admin/annotations?status=${encodeURIComponent(status)}&limit=30`);
+      if (!res.ok) {
+        showAlert(alertEl, "error", `Failed to load annotations (${res.status})`);
+        return;
+      }
+      const data = await res.json();
+      const items = data.items || [];
+      if (!items.length) {
+        listEl.innerHTML = `<div style="color:var(--text-muted); font-size:13px;">No annotations in this status.</div>`;
+        return;
+      }
+      listEl.innerHTML = items.map((item) => `
+        <div class="stat-box" style="padding:12px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+            <div>
+              <strong>${escapeHtml(item.submission_id)}</strong> (${escapeHtml(item.problem_id || "—")})
+              <span class="status-pill">${escapeHtml(item.original_verdict || "—")}</span>
+              <span class="status-pill warn">${escapeHtml(item.verification_status)}</span>
+            </div>
+            <div style="display:flex; gap:6px;">
+              <button class="btn btn-submit" data-review-action="ACCEPT" data-sub-id="${escapeHtml(item.submission_id)}" style="height:26px; font-size:11px;">✓ Accept</button>
+              <button class="btn" data-review-action="MARK_UNCERTAIN" data-sub-id="${escapeHtml(item.submission_id)}" style="height:26px; font-size:11px;">? Uncertain</button>
+              <button class="btn" data-review-action="REJECT" data-sub-id="${escapeHtml(item.submission_id)}" style="height:26px; font-size:11px; color:var(--red);">✕ Reject</button>
+            </div>
+          </div>
+          <div style="margin-top:6px; font-size:12px;">
+            <strong>Proposed Labels:</strong>
+            ${(item.labels || []).map((l) => `<code>${escapeHtml(l.label_id)}</code> (${escapeHtml(l.evidence || "")})`).join(" | ")}
+          </div>
+          <pre class="code-readonly" style="margin-top:6px; max-height:120px; overflow:auto; font-size:11.5px;">${escapeHtml(item.source_code)}</pre>
+        </div>
+      `).join("");
+
+      listEl.querySelectorAll("[data-review-action]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const resRev = await adminFetch(`/api/admin/annotations/${encodeURIComponent(btn.dataset.subId)}/review`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: btn.dataset.reviewAction, note: "Reviewed via Admin UI" }),
+          });
+          if (resRev.ok) {
+            await loadAdminAnnotations();
+            await loadAdminLabels();
+          }
+        });
+      });
+    }
+
+    async function exportAdminVerified() {
+      const alertEl = document.getElementById("adminAlert");
+      const res = await adminFetch("/api/admin/annotations/export", { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showAlert(alertEl, "error", data.detail || `Export failed (${res.status})`);
+        return;
+      }
+      showAlert(alertEl, "success", `Exported ${data.verified_count} verified records to ${data.final_labeled_dataset_path}`);
+    }
 
     // -------------------------------------------------------------------------
     // Initialize App

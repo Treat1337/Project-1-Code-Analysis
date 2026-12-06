@@ -304,7 +304,7 @@ select{height:30px;border:1px solid #3a3a3a;border-radius:6px;background:#2a2a2a
           <button class="icon-btn" id="resetCode">Reset</button>
           <button class="icon-btn" id="formatCode">Format</button>
           <div class="settings-row">
-            <input id="ollamaModel" value="qwen2.5-coder:3b" aria-label="Ollama model">
+            <input id="ollamaModel" value="qwen3.5:4b" aria-label="Ollama model">
           </div>
           <div class="spacer"></div>
         </div>
@@ -524,7 +524,7 @@ async function explainWithAI(){
       failing_input:failed.stdin||"",
       actual_output:failed.stdout||"",
       expected_output:failed.expected_stdout||"",
-      model:document.getElementById("ollamaModel").value.trim()||"qwen2.5-coder:3b-instruct-q8_0"
+      model:document.getElementById("ollamaModel").value.trim()||"qwen3.5:4b"
     })});
     const payload=await response.json();
     if(payload.available)state.aiResponse=payload.response||"No explanation returned.";

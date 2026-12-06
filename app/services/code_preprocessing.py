@@ -113,6 +113,42 @@ def strip_cpp_boilerplate(code: str) -> str:
     return compact if compact else cleaned
 
 
+def preprocess_cpp_preserving_semantics(code: str) -> tuple[str, dict[str, Any]]:
+    """
+    Normalize C++ source code for CodeBERT/AST models WITHOUT removing macros,
+    headers, type aliases, global declarations, or templates.
+    Returns (processed_code, preprocessing_metadata).
+    """
+    raw = code or ""
+    if is_corrupted_code(raw):
+        return "", {
+            "raw_chars": len(raw),
+            "processed_chars": 0,
+            "raw_lines": len(raw.splitlines()),
+            "processed_lines": 0,
+            "corrupted": True,
+            "has_macros": False,
+            "has_type_aliases": False,
+            "has_templates": False,
+        }
+
+    cleaned = clean_cpp_code(raw)
+    if not cleaned:
+        cleaned = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+    meta = {
+        "raw_chars": len(raw),
+        "processed_chars": len(cleaned),
+        "raw_lines": len(raw.splitlines()),
+        "processed_lines": len(cleaned.splitlines()),
+        "corrupted": False,
+        "has_macros": bool(re.search(r"^\s*#\s*define\b", cleaned, re.MULTILINE)),
+        "has_type_aliases": bool(re.search(r"\b(?:typedef|using)\b", cleaned)),
+        "has_templates": bool(re.search(r"\btemplate\s*<", cleaned)),
+    }
+    return cleaned, meta
+
+
 def summarize_problem_context(
     problem_description: str = "",
     sample_input: str = "",

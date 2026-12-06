@@ -4,14 +4,21 @@ __pycache__/
 .streamlit/
 .env
 *.py[cod]
+.vscode/
 
 # Project CodeNet source submissions are too large for a normal Git repository.
-Dataset/
+# Keep only the Project CodeNet README trackable in Dataset.
+Dataset/*
+!Dataset/Project_CodeNet/
+Dataset/Project_CodeNet/*
+!Dataset/Project_CodeNet/README.md
 artifacts/code-models/astnn/
 artifacts/code-models/classifier/
 artifacts/code-models/codebert/
 Dataset/codenet_verdicts_50pct.csv
-
+Dataset\codenet_verdicts_smoke.csv
+Dataset\codenet_verdicts.csv
+Dataset\knowledge.json
 # Temporary directories
 temp/
 *.tmp

@@ -33,7 +33,8 @@ class TrainedCodeClassifier:
         problem_description: str = "",
         sample_input: str = "",
         sample_output: str = "",
+        **kwargs: Any,
     ) -> dict[str, Any]:
         return self.model.predict(
-            code, compiler_message, problem_description, sample_input, sample_output
+            code, compiler_message, problem_description, sample_input, sample_output, **kwargs
         )

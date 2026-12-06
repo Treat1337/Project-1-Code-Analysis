@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -62,39 +63,38 @@ func main() {
 		Addr:              cfg.Addr(),
 		Handler:           router,
 		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      15 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      120 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 
 	bgCtx, stopBg := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopBg()
 
-	// Background maintenance: clean expired sessions & run periodic SQLite backups.
+	// Start lifecycle-managed periodic SQLite WAL backup scheduler.
+	backupScheduler := database.NewBackupScheduler(db, cfg.BackupDir, cfg.BackupInterval, cfg.BackupMaxKeep, log.Default())
+	if err := backupScheduler.Start(bgCtx); err != nil {
+		log.Fatalf("failed to start backup scheduler: %v", err)
+	}
+
+	// Background session cleanup tracked with WaitGroup so db.Close() waits for it.
+	var bgWg sync.WaitGroup
+	bgWg.Add(1)
 	go func() {
+		defer bgWg.Done()
 		cleanupTicker := time.NewTicker(15 * time.Minute)
-		backupTicker := time.NewTicker(cfg.BackupInterval)
 		defer cleanupTicker.Stop()
-		defer backupTicker.Stop()
 
 		for {
 			select {
 			case <-bgCtx.Done():
 				return
 			case <-cleanupTicker.C:
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				ctx, cancel := context.WithTimeout(bgCtx, 5*time.Second)
 				if removed, err := authService.CleanupExpiredSessions(ctx); err != nil {
 					log.Printf("session cleanup error: %v", err)
 				} else if removed > 0 {
 					log.Printf("cleaned up %d expired sessions", removed)
-				}
-				cancel()
-			case <-backupTicker.C:
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-				if path, err := database.Backup(ctx, db, cfg.BackupDir); err != nil {
-					log.Printf("sqlite backup error: %v", err)
-				} else {
-					log.Printf("sqlite backup created: %s", path)
 				}
 				cancel()
 			}
@@ -111,9 +111,18 @@ func main() {
 	<-bgCtx.Done()
 	log.Println("shutting down Go backend...")
 
+	// 1. Shutdown HTTP server first so no new DB requests arrive.
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelShutdown()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("graceful shutdown error: %v", err)
 	}
+
+	// 2. Stop backup scheduler and wait for any in-flight backup before closing db.
+	if err := backupScheduler.Stop(15 * time.Second); err != nil {
+		log.Printf("backup scheduler shutdown warning: %v", err)
+	}
+
+	// 3. Wait for session cleanup goroutine before deferred db.Close() executes.
+	bgWg.Wait()
 }

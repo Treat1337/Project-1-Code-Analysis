@@ -34,9 +34,7 @@ type ModelPrediction struct {
 }
 
 type AIPredictResult struct {
-	ASTNN           ModelPrediction   `json:"astnn"`
-	CodeBERT        ModelPrediction   `json:"codebert"`
-	CodeClassifier  ModelPrediction   `json:"codeclassifier"`
+	OwenRAG         map[string]any    `json:"owen_rag,omitempty"`
 	ModelVersion    map[string]string `json:"model_version"`
 	PipelineVersion string            `json:"pipeline_version"`
 	AnalysisTimeMs  int64             `json:"analysis_time_ms"`

@@ -50,9 +50,7 @@ type ServiceStatusMap struct {
 }
 
 type StructuredAnalysisResult struct {
-	ASTNN           *ModelPrediction        `json:"astnn,omitempty"`
-	CodeBERT        *ModelPrediction        `json:"codebert,omitempty"`
-	CodeClassifier  *ModelPrediction        `json:"codeclassifier,omitempty"`
+	OwenRAG         map[string]any          `json:"owen_rag,omitempty"`
 	Compiler        CompilerAnalysisSummary `json:"compiler"`
 	ModelVersion    map[string]string       `json:"model_version,omitempty"`
 	PipelineVersion string                  `json:"pipeline_version"`
@@ -132,14 +130,27 @@ func (s *CodeService) Submit(ctx context.Context, userID int64, input CodeSubmit
 
 	sub, err := s.submissions.CreateProcessing(ctx, userID, input.Code, lang, problemID, requestID)
 	if err != nil {
+		if errors.Is(err, repositories.ErrDuplicateRequestID) && requestID != "" {
+			existing, getErr := s.submissions.GetByRequestIDForUser(ctx, userID, requestID)
+			if getErr == nil {
+				var parsed StructuredAnalysisResult
+				if existing.AnalysisResult != nil {
+					_ = json.Unmarshal([]byte(*existing.AnalysisResult), &parsed)
+				}
+				return SubmitResponse{
+					Submission: existing,
+					Analysis:   parsed,
+				}, nil
+			}
+		}
 		return SubmitResponse{}, fmt.Errorf("create processing submission: %w", err)
 	}
 
 	started := time.Now()
-	svcStatus := ServiceStatusMap{Compiler: "ok", AI: "ok"}
+	svcStatus := ServiceStatusMap{Compiler: "ok", AI: "skipped"}
 	var errParts []string
 
-	// 1. Run Compiler Service
+	// 1. Run Compiler Service (Submit only grades & persists; AI Analysis is triggered on demand by user)
 	compRes, compErr := s.compiler.Execute(ctx, CompilerRequest{
 		ProblemID:   problemID,
 		Language:    lang,
@@ -150,7 +161,6 @@ func (s *CodeService) Submit(ctx context.Context, userID int64, input CodeSubmit
 
 	var compilerSummary CompilerAnalysisSummary
 	var compileStatus string
-	var compilerMsg string
 	var compPtr *CompilerResult
 
 	if compErr != nil {
@@ -169,7 +179,6 @@ func (s *CodeService) Submit(ctx context.Context, userID int64, input CodeSubmit
 	} else {
 		compPtr = &compRes
 		compileStatus = compRes.CompileStatus
-		compilerMsg = compRes.Stderr
 		compilerSummary = CompilerAnalysisSummary{
 			Status:          compRes.CompileStatus,
 			Verdict:         compRes.Verdict,
@@ -183,15 +192,6 @@ func (s *CodeService) Submit(ctx context.Context, userID int64, input CodeSubmit
 		}
 	}
 
-	// 2. Run Python AI Service (ASTNN, CodeBERT, CodeClassifier)
-	aiRes, aiErr := s.ai.Predict(ctx, AIPredictRequest{
-		Code:               input.Code,
-		CompilerMessage:    compilerMsg,
-		ProblemDescription: input.ProblemDescription,
-		SampleInput:        input.SampleInput,
-		SampleOutput:       input.SampleOutput,
-	})
-
 	analysis := StructuredAnalysisResult{
 		Compiler:        compilerSummary,
 		PipelineVersion: s.pipelineVersion,
@@ -199,34 +199,13 @@ func (s *CodeService) Submit(ctx context.Context, userID int64, input CodeSubmit
 	}
 
 	var modelVersionStr string
-	if aiErr != nil {
-		if errors.Is(aiErr, ErrAIServiceTimeout) {
-			analysis.ServiceStatus.AI = "timeout"
-		} else {
-			analysis.ServiceStatus.AI = "error"
-		}
-		errParts = append(errParts, "ai: "+aiErr.Error())
-	} else {
-		analysis.ASTNN = &aiRes.ASTNN
-		analysis.CodeBERT = &aiRes.CodeBERT
-		analysis.CodeClassifier = &aiRes.CodeClassifier
-		analysis.ModelVersion = aiRes.ModelVersion
-		if aiRes.PipelineVersion != "" {
-			analysis.PipelineVersion = aiRes.PipelineVersion
-		}
-		mvBytes, _ := json.Marshal(aiRes.ModelVersion)
-		modelVersionStr = string(mvBytes)
-	}
-
 	analysis.AnalysisTimeMs = time.Since(started).Milliseconds()
 
-	// Determine overall submission status without conflating AI predictions with actual execution verdict.
+	// Determine overall submission status strictly from execution/compiler result.
 	overallStatus := "completed"
 	switch {
-	case compErr != nil && aiErr != nil:
+	case compErr != nil:
 		overallStatus = "failed"
-	case compErr != nil || aiErr != nil:
-		overallStatus = "partial_error"
 	case compileStatus == "compile_error":
 		overallStatus = "compile_error"
 	}
@@ -251,8 +230,11 @@ func (s *CodeService) Submit(ctx context.Context, userID int64, input CodeSubmit
 		modelVersionPtr = &modelVersionStr
 	}
 
+	updateCtx, cancelUpdate := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancelUpdate()
+
 	updatedSub, updateErr := s.submissions.UpdateResult(
-		ctx,
+		updateCtx,
 		sub.ID,
 		userID,
 		overallStatus,

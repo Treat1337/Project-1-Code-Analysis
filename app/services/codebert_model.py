@@ -7,10 +7,17 @@ import torch
 from torch import Tensor, nn
 from transformers import AutoConfig, AutoModel, AutoModelForSequenceClassification, AutoTokenizer
 
+from app.config import CODE_NET_METADATA, PROBLEM_DESCRIPTIONS
 from app.services.code_preprocessing import (
     STATIC_FEATURE_NAMES,
     StaticFeatureScaler,
     safe_extract_static_features,
+)
+from app.services.problem_constraints import (
+    VALID_INPUT_MODES,
+    format_codebert_input,
+    load_problem_metadata_map,
+    resolve_problem_context,
 )
 from scripts.codenet_dataset import format_model_text
 
@@ -129,6 +136,7 @@ class TrainedCodeBERTModel:
         self.device = device
         self.labels: list[str] = metadata["labels"]
         self.max_length = int(metadata["max_length"])
+        self.input_mode = str(metadata.get("input_mode", "legacy"))
         self.use_static_features = bool(metadata.get("use_static_features", False))
         self.model_version = str(
             metadata.get(
@@ -146,6 +154,7 @@ class TrainedCodeBERTModel:
 
         self.tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
         self.scaler: StaticFeatureScaler | None = None
+        self._problem_meta_cache: dict[str, dict[str, Any]] | None = None
 
         if self.use_static_features:
             expected_names = metadata.get("static_feature_names", list(STATIC_FEATURE_NAMES))
@@ -177,6 +186,10 @@ class TrainedCodeBERTModel:
         problem_descriptions: list[str] | None = None,
         sample_inputs: list[str] | None = None,
         sample_outputs: list[str] | None = None,
+        *,
+        problem_ids: list[str | None] | None = None,
+        time_limits_ms: list[int | None] | None = None,
+        memory_limits_kb: list[int | None] | None = None,
     ) -> list[dict[str, Any]]:
         if not codes:
             return []
@@ -185,18 +198,52 @@ class TrainedCodeBERTModel:
         descs = problem_descriptions or [""] * n
         s_ins = sample_inputs or [""] * n
         s_outs = sample_outputs or [""] * n
+        pids = problem_ids or [None] * n
+        tl_list = time_limits_ms or [None] * n
+        ml_list = memory_limits_kb or [None] * n
 
-        texts = [
-            format_model_text(
-                codes[i] or "",
-                cmsgs[i],
-                descs[i],
-                s_ins[i],
-                s_outs[i],
-                strip_boilerplate=True,
-            )
-            for i in range(n)
-        ]
+        texts: list[str] = []
+        for i in range(n):
+            desc = descs[i]
+            tl_ms = tl_list[i]
+            ml_kb = ml_list[i]
+            if pids[i] and (not desc or tl_ms is None):
+                if self._problem_meta_cache is None:
+                    self._problem_meta_cache = load_problem_metadata_map(CODE_NET_METADATA)
+                resolved_desc, resolved_tl, resolved_ml = resolve_problem_context(
+                    pids[i],
+                    descriptions_dir=PROBLEM_DESCRIPTIONS,
+                    metadata_map=self._problem_meta_cache,
+                )
+                if not desc:
+                    desc = resolved_desc
+                if tl_ms is None:
+                    tl_ms = resolved_tl
+                if ml_kb is None:
+                    ml_kb = resolved_ml
+
+            if self.input_mode in VALID_INPUT_MODES:
+                text, _ = format_codebert_input(
+                    codes[i] or "",
+                    input_mode=self.input_mode,
+                    problem_description=desc,
+                    time_limit_ms=tl_ms,
+                    memory_limit_kb=ml_kb,
+                    compiler_message=cmsgs[i],
+                    tokenizer=self.tokenizer,
+                    max_length=self.max_length,
+                )
+            else:
+                text = format_model_text(
+                    codes[i] or "",
+                    cmsgs[i],
+                    desc,
+                    s_ins[i],
+                    s_outs[i],
+                    strip_boilerplate=True,
+                )
+            texts.append(text)
+
         with torch.no_grad():
             inputs = self.tokenizer(
                 texts,
@@ -224,6 +271,7 @@ class TrainedCodeBERTModel:
                 "label": self.labels[int(idx)],
                 "confidence": round(float(conf), 4),
                 "model_version": self.model_version,
+                "input_mode": self.input_mode,
                 "note": "Experimental prediction only; never overrides the compiler or test runner verdict.",
             }
             for conf, idx in zip(confidences.tolist(), indices.tolist())
@@ -236,6 +284,10 @@ class TrainedCodeBERTModel:
         problem_description: str = "",
         sample_input: str = "",
         sample_output: str = "",
+        *,
+        problem_id: str | None = None,
+        time_limit_ms: int | None = None,
+        memory_limit_kb: int | None = None,
     ) -> dict[str, Any]:
         return self.predict_batch(
             [code],
@@ -243,4 +295,7 @@ class TrainedCodeBERTModel:
             [problem_description],
             [sample_input],
             [sample_output],
+            problem_ids=[problem_id],
+            time_limits_ms=[time_limit_ms],
+            memory_limits_kb=[memory_limit_kb],
         )[0]
