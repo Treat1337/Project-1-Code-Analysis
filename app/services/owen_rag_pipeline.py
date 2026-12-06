@@ -73,6 +73,7 @@ def run_owen_rag_analysis(
     problem_description: str = "",
     llm_caller: Any = None,
     db_path: Path | None = None,
+    output_language: str = "vi",
 ) -> dict[str, Any]:
     """
     Execute the full Owen + Label-based RAG pipeline and return a structured report.
@@ -115,6 +116,7 @@ def run_owen_rag_analysis(
             llm_caller=llm_caller,
             db_path=db_path,
             save_to_db=False,
+            output_language=output_language,
         )
     except OwenAPIError as exc:
         quota = check_owen_quota()
@@ -248,6 +250,7 @@ def analyze_accepted_potential_issues(
     problem_description: str = "",
     llm_caller: Any = None,
     db_path: Path | None = None,
+    output_language: str = "vi",
 ) -> dict[str, Any]:
     """Analyze edge cases and potential risks for code that passed current test cases."""
     started = time.monotonic()
@@ -278,8 +281,10 @@ def analyze_accepted_potential_issues(
         db_path=db_path,
     )
 
+    target_lang = "English" if (output_language or "").strip().lower() == "en" else "Vietnamese"
     prompt = (
         "You are an expert C/C++ code reviewer analyzing an ACCEPTED solution for hidden edge cases and potential risks.\n"
+        f"Output language: {target_lang}. Explain the code analysis in {target_lang}. Keep technical identifiers, variable/function names, C++ code, and error labels unchanged.\n"
         "Check strictly for: empty/minimal inputs (N=0, N=1), maximum constraints, negative/zero values, integer overflow (32-bit vs 64-bit), "
         "array/vector bounds, uninitialized variables, and I/O edge cases.\n"
         "If the code already handles all constraints safely, set `has_potential_issues` to false and state that clearly. Do NOT invent fake issues.\n"
@@ -289,7 +294,7 @@ def analyze_accepted_potential_issues(
         "Return ONLY raw JSON with this schema:\n"
         "{\n"
         '  "has_potential_issues": true,\n'
-        '  "overall_assessment": "Summary in Vietnamese",\n'
+        f'  "overall_assessment": "Summary in {target_lang}",\n'
         '  "potential_issues": [\n'
         "    {\n"
         '      "title": "Short issue title",\n'
@@ -348,6 +353,7 @@ def analyze_accepted_optimization(
     problem_description: str = "",
     llm_caller: Any = None,
     db_path: Path | None = None,
+    output_language: str = "vi",
 ) -> dict[str, Any]:
     """
     Analyze an ACCEPTED solution for Time/Space complexity, C++ Best Practices,
@@ -375,8 +381,10 @@ def analyze_accepted_optimization(
         db_path=db_path,
     )
 
+    target_lang = "English" if (output_language or "").strip().lower() == "en" else "Vietnamese"
     prompt = (
         "You are an expert C++ competitive programming & performance engineer reviewing an ACCEPTED solution.\n"
+        f"Output language: {target_lang}. Explain the code analysis in {target_lang}. Keep technical identifiers, variable/function names, C++ code, and error labels unchanged.\n"
         "Analyze optimization potential across:\n"
         "A. Time Complexity (Big-O, unnecessary nested loops, repeated computations, better algorithm)\n"
         "B. Space Complexity (memory usage, unnecessary allocations/copies)\n"
@@ -390,7 +398,7 @@ def analyze_accepted_optimization(
         f"Problem ID: {problem_id or 'unknown'}\n"
         f"Problem Description: {problem_description.strip()[:1200] or '(not provided)'}\n\n"
         f"Source Code:\n```cpp\n{prep['normalized_code'][:5000]}\n```\n\n"
-        "Return ONLY raw JSON matching this exact schema (use Vietnamese for explanations):\n"
+        f"Return ONLY raw JSON matching this exact schema (use {target_lang} for explanations):\n"
         "{\n"
         '  "already_optimal": false,\n'
         '  "current_assessment": "1. Đánh giá code hiện tại",\n'

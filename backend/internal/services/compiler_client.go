@@ -135,7 +135,7 @@ func (c *HTTPCompilerClient) Execute(ctx context.Context, req CompilerRequest) (
 
 	lowerVerdict := strings.ToLower(verdict)
 	switch {
-	case strings.Contains(lowerVerdict, "compile"):
+	case isCompileErrorVerdict(verdict):
 		compileStatus = "compile_error"
 		exitCode = 1
 		if stderr != "" {
@@ -160,6 +160,12 @@ func (c *HTTPCompilerClient) Execute(ctx context.Context, req CompilerRequest) (
 		TotalCount:         raw.TotalCount,
 		Tests:              raw.Tests,
 	}, nil
+}
+
+func isCompileErrorVerdict(verdict string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(verdict))
+	normalized = strings.NewReplacer("_", " ", "-", " ").Replace(normalized)
+	return normalized == "compile error" || normalized == "compilation error"
 }
 
 func isTimeoutErr(err error) bool {

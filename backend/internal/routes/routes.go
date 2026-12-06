@@ -43,6 +43,7 @@ func NewRouter(deps Dependencies) http.Handler {
 	}
 	if deps.SubmissionHandler != nil {
 		mux.Handle("GET /api/submissions/stats", requireAuth(http.HandlerFunc(deps.SubmissionHandler.Stats)))
+		mux.Handle("GET /api/submissions/problem-statuses", requireAuth(http.HandlerFunc(deps.SubmissionHandler.ProblemStatuses)))
 		mux.Handle("GET /api/submissions", requireAuth(http.HandlerFunc(deps.SubmissionHandler.List)))
 		mux.Handle("GET /api/submissions/{id}", requireAuth(http.HandlerFunc(deps.SubmissionHandler.GetByID)))
 		mux.Handle("DELETE /api/submissions/{id}", requireAuth(csrfProtect(http.HandlerFunc(deps.SubmissionHandler.DeleteByID))))

@@ -70,8 +70,11 @@ def api_ai_feedback(request: ApiAiRequest) -> dict[str, Any]:
         prompt += f"### Actual Output:\n```\n{request.actual_output.strip()[:600]}\n```\n\n"
     if request.stderr:
         prompt += f"### Diagnostics / Stderr:\n```\n{request.stderr.strip()[:800]}\n```\n\n"
+    target_lang = "English" if (getattr(request, "output_language", "vi") == "en") else "Vietnamese"
     prompt += (
         f"### User Code ({request.language}):\n```{request.language}\n{request.code[:2000]}\n```\n\n"
+        f"Output language: {target_lang}.\n"
+        f"Explain the code analysis in {target_lang}. Keep technical identifiers, C++ code, and error labels unchanged.\n"
         "Please provide your explanation structured under these three headings in clean Markdown:\n"
         "### 1. Root Cause\nExplain the underlying logical or runtime error that caused this verdict.\n\n"
         "### 2. Specific Flaw\nPoint out the specific lines of code, faulty conditions, or miscalculations.\n\n"
@@ -196,18 +199,21 @@ def api_owen_rag_analysis(request: OwenAnalysisRequest) -> dict[str, Any]:
 
     desc, _, _ = _get_problem_context_for_request(request)
     mode = (request.analysis_mode or "error_analysis").strip().lower()
+    out_lang = (getattr(request, "output_language", "vi") or "vi").strip().lower()
 
     if mode == "potential_issues":
         return analyze_accepted_potential_issues(
             code=request.code,
             problem_id=request.problem_id or "",
             problem_description=desc,
+            output_language=out_lang,
         )
     if mode == "optimize":
         return analyze_accepted_optimization(
             code=request.code,
             problem_id=request.problem_id or "",
             problem_description=desc,
+            output_language=out_lang,
         )
     return run_owen_rag_analysis(
         code=request.code,
@@ -215,6 +221,7 @@ def api_owen_rag_analysis(request: OwenAnalysisRequest) -> dict[str, Any]:
         original_verdict=request.verdict,
         compiler_diagnostics=request.compiler_message,
         problem_description=desc,
+        output_language=out_lang,
     )
 
 

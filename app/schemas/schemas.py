@@ -83,6 +83,7 @@ class ClassifyRequest(BaseModel):
     problem_description: str = Field(default="", max_length=32768)
     sample_input: str = Field(default="", max_length=16384)
     sample_output: str = Field(default="", max_length=16384)
+    output_language: str = Field(default="vi", pattern=r"^(vi|en)$")
 
     @field_validator("code")
     @classmethod
@@ -182,3 +183,4 @@ class ApiAiRequest(BaseModel):
     stderr: str = ""
     language: str = "cpp"
     model: str = "qwen3.5:4b"
+    output_language: str = Field(default="vi", pattern=r"^(vi|en)$")

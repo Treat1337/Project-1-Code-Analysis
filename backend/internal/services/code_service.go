@@ -258,6 +258,10 @@ func (s *CodeService) GetSubmissionStats(ctx context.Context, userID int64) (rep
 	return s.submissions.StatsByUser(ctx, userID)
 }
 
+func (s *CodeService) GetProblemStatuses(ctx context.Context, userID int64) (repositories.ProblemStatusSummary, error) {
+	return s.submissions.ProblemStatusesByUser(ctx, userID)
+}
+
 func (s *CodeService) ListSubmissions(
 	ctx context.Context,
 	userID int64,

@@ -140,6 +140,61 @@ type SubmissionStats struct {
 	CompileErrors int `json:"compile_errors"`
 }
 
+// ProblemStatusSummary holds per-problem completion status ('completed' | 'in_progress')
+// and aggregate counts for a single authenticated user.
+type ProblemStatusSummary struct {
+	Statuses        map[string]string `json:"statuses"`
+	CompletedCount  int               `json:"completed_count"`
+	InProgressCount int               `json:"in_progress_count"`
+}
+
+// ProblemStatusesByUser computes each attempted problem's status for userID in a single query:
+//   - 'completed' if at least one submission has official compiler verdict 'Accepted'
+//     (never downgraded by later failing submissions)
+//   - 'in_progress' if user has >= 1 submission for that problem and none is 'Accepted'
+//   - problems absent from the map are 'not_started'
+func (r *SubmissionRepository) ProblemStatusesByUser(ctx context.Context, userID int64) (ProblemStatusSummary, error) {
+	rows, err := r.db.QueryContext(
+		ctx,
+		`SELECT
+			problem_id,
+			MAX(CASE
+				WHEN LOWER(COALESCE(json_extract(analysis_result, '$.compiler.verdict'), '')) = 'accepted'
+				THEN 1 ELSE 0
+			END) AS is_completed
+		 FROM submissions
+		 WHERE user_id = ? AND problem_id != ''
+		 GROUP BY problem_id`,
+		userID,
+	)
+	if err != nil {
+		return ProblemStatusSummary{}, fmt.Errorf("query problem statuses: %w", err)
+	}
+	defer rows.Close()
+
+	summary := ProblemStatusSummary{
+		Statuses: make(map[string]string),
+	}
+	for rows.Next() {
+		var pid string
+		var isCompleted int
+		if err := rows.Scan(&pid, &isCompleted); err != nil {
+			return ProblemStatusSummary{}, fmt.Errorf("scan problem status: %w", err)
+		}
+		if isCompleted == 1 {
+			summary.Statuses[pid] = "completed"
+			summary.CompletedCount++
+		} else {
+			summary.Statuses[pid] = "in_progress"
+			summary.InProgressCount++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return ProblemStatusSummary{}, fmt.Errorf("iterate problem statuses: %w", err)
+	}
+	return summary, nil
+}
+
 // StatsByUser computes submission overview counts from SQLite for userID.
 func (r *SubmissionRepository) StatsByUser(ctx context.Context, userID int64) (SubmissionStats, error) {
 	var stats SubmissionStats
@@ -149,7 +204,19 @@ func (r *SubmissionRepository) StatsByUser(ctx context.Context, userID int64) (S
 			COUNT(1) AS total,
 			COALESCE(SUM(CASE WHEN LOWER(COALESCE(json_extract(analysis_result, '$.compiler.verdict'), '')) = 'accepted' THEN 1 ELSE 0 END), 0) AS accepted,
 			COALESCE(SUM(CASE
-				WHEN compile_status = 'compile_error' OR status = 'compile_error' THEN 1
+				WHEN LOWER(REPLACE(REPLACE(TRIM(COALESCE(
+					CASE WHEN json_valid(analysis_result)
+						THEN json_extract(analysis_result, '$.compiler.verdict')
+					END,
+					''
+				)), '_', ' '), '-', ' ')) IN ('compile error', 'compilation error')
+				 AND LOWER(TRIM(COALESCE(
+					CASE WHEN json_valid(analysis_result)
+						THEN json_extract(analysis_result, '$.service_status.compiler')
+					END,
+					''
+				))) IN ('', 'ok')
+				THEN 1
 				ELSE 0
 			END), 0) AS compile_errors,
 			COALESCE(SUM(CASE

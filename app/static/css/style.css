@@ -1259,6 +1259,127 @@
       line-height: 1.55;
       white-space: pre;
     }
+    /* Problem Drawer Filter, Sort, Badges & Pagination */
+    .drawer-progress-bar {
+      font-size: 12px;
+      color: var(--text-secondary);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-top: 6px;
+    }
+    .drawer-status-tabs {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 6px;
+      margin-top: 8px;
+    }
+    .drawer-status-tab {
+      background: #1a1a1a;
+      border: 1px solid var(--border);
+      color: var(--text-secondary);
+      border-radius: 6px;
+      padding: 5px 8px;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+      transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+    }
+    .drawer-status-tab:hover {
+      border-color: #4b5563;
+      color: var(--text-primary);
+    }
+    .drawer-status-tab.active {
+      border-color: var(--accent, #ffa116);
+      background: rgba(255, 161, 22, 0.14);
+      color: var(--accent, #ffa116);
+    }
+    .drawer-status-tab .tab-count {
+      background: rgba(255, 255, 255, 0.08);
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 10.5px;
+    }
+    .drawer-sort-select {
+      width: 100%;
+      margin-top: 8px;
+      height: 32px;
+      font-size: 12px;
+    }
+    .prob-status-badge {
+      margin-left: auto;
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+      flex-shrink: 0;
+      white-space: nowrap;
+    }
+    .prob-status-badge.completed {
+      background: rgba(34, 197, 94, 0.16);
+      color: #4ade80;
+      border: 1px solid rgba(34, 197, 94, 0.35);
+    }
+    .prob-status-badge.in_progress {
+      background: rgba(250, 204, 21, 0.15);
+      color: #facc15;
+      border: 1px solid rgba(250, 204, 21, 0.35);
+    }
+    .prob-status-badge.not_started {
+      background: rgba(148, 163, 184, 0.1);
+      color: var(--text-muted);
+      border: 1px solid rgba(148, 163, 184, 0.22);
+    }
+    .drawer-empty {
+      padding: 28px 16px;
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 13px;
+    }
+    .drawer-pagination {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 14px;
+      border-top: 1px solid var(--border);
+      background: #141414;
+      flex: none;
+    }
+
+    /* Language Switcher (VI | EN) */
+    .lang-switcher {
+      display: inline-flex;
+      align-items: center;
+      background: #1c1c1c;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 2px;
+      gap: 2px;
+      flex-shrink: 0;
+    }
+    .lang-btn {
+      background: transparent;
+      border: none;
+      color: var(--text-muted);
+      font-size: 11.5px;
+      font-weight: 700;
+      padding: 4px 8px;
+      border-radius: 4px;
+      cursor: pointer;
+      line-height: 1.2;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+    .lang-btn:hover {
+      color: var(--text-primary);
+    }
+    .lang-btn.active {
+      background: var(--accent, #ffa116);
+      color: #111;
+    }
     @media (max-width: 900px) {
       .stats-grid,
       .account-info-grid,
@@ -1267,5 +1388,23 @@
       }
       .top-problem-info {
         max-width: 180px;
+      }
+    }
+    @media (max-width: 768px) {
+      .topbar {
+        height: auto;
+        min-height: 48px;
+        flex-wrap: wrap;
+        padding: 6px 10px;
+        gap: 6px;
+      }
+      .topbar .btn {
+        font-size: 12px;
+        padding: 4px 8px;
+      }
+      .top-problem-info {
+        max-width: 100%;
+        order: 10;
+        width: 100%;
       }
     }

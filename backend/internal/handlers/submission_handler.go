@@ -34,6 +34,22 @@ func (h *SubmissionHandler) Stats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, stats)
 }
 
+// ProblemStatuses handles GET /api/submissions/problem-statuses.
+func (h *SubmissionHandler) ProblemStatuses(w http.ResponseWriter, r *http.Request) {
+	user, ok := middleware.UserFromContext(r.Context())
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+		return
+	}
+
+	summary, err := h.codeService.GetProblemStatuses(r.Context(), user.ID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load problem statuses"})
+		return
+	}
+	writeJSON(w, http.StatusOK, summary)
+}
+
 // List handles GET /api/submissions?page=1&limit=20&status=...
 func (h *SubmissionHandler) List(w http.ResponseWriter, r *http.Request) {
 	user, ok := middleware.UserFromContext(r.Context())

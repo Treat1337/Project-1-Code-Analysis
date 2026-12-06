@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="vi">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Project_CodeNet Analysis & Runner</title>
+  <title>Phân tích Mã nguồn &amp; Thực thi C++ — Project_CodeNet</title>
   <!-- Marked.js for Markdown rendering (with inline fallback) -->
   <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
   <link rel="stylesheet" href="/static/css/style.css">
@@ -12,33 +12,38 @@
   <div class="app">
     <!-- Top Navigation Bar -->
     <header class="topbar">
-      <button class="btn" id="btnDrawer">☰ Problem List</button>
-      <button class="btn btn-icon" id="btnPrev" title="Previous Problem">‹</button>
-      <button class="btn btn-icon" id="btnNext" title="Next Problem">›</button>
-      <button class="btn" id="btnRandom" title="Pick Random Problem">🔀 Random</button>
+      <button class="btn" id="btnDrawer" data-i18n="nav.problemList">☰ Danh sách bài</button>
+      <button class="btn btn-icon" id="btnPrev" data-i18n-title="nav.prevProblem" title="Bài trước">‹</button>
+      <button class="btn btn-icon" id="btnNext" data-i18n-title="nav.nextProblem" title="Bài tiếp theo">›</button>
+      <button class="btn" id="btnRandom" data-i18n="nav.random" data-i18n-title="nav.randomTitle" title="Chọn bài ngẫu nhiên">🔀 Ngẫu nhiên</button>
 
       <div class="top-problem-info">
         <span class="prob-id-badge" id="topProblemId">p00001</span>
-        <span id="topProblemTitle">Loading problem...</span>
+        <span id="topProblemTitle" data-i18n="nav.loadingProblem">Đang tải bài tập...</span>
       </div>
 
-      <button class="btn btn-run" id="btnRun">▶ Run</button>
-      <button class="btn btn-submit" id="btnSubmit">✓ Submit</button>
-      <button class="btn" id="btnAiAnalysis" style="border-color: rgba(59, 130, 246, 0.55); color: #93c5fd;">✦ AI Analysis</button>
+      <button class="btn btn-run" id="btnRun" data-i18n="nav.run">▶ Chạy thử</button>
+      <button class="btn btn-submit" id="btnSubmit" data-i18n="nav.submit">✓ Nộp bài</button>
+      <button class="btn" id="btnAiAnalysis" data-i18n="nav.aiAnalysis" style="border-color: rgba(59, 130, 246, 0.55); color: #93c5fd;">✦ Phân tích AI</button>
       <span class="timer" id="topTimer">00:00</span>
 
       <div class="spacer"></div>
 
+      <div class="lang-switcher" id="langSwitcher" role="group" data-i18n-title="nav.langLabel" title="Ngôn ngữ">
+        <button type="button" class="lang-btn active" data-lang="vi" aria-pressed="true">VI</button>
+        <button type="button" class="lang-btn" data-lang="en" aria-pressed="false">EN</button>
+      </div>
+
       <div class="auth-nav-wrap" id="authNavWrap">
-        <button class="btn btn-login-nav" id="btnOpenAuth">Login</button>
+        <button class="btn btn-login-nav" id="btnOpenAuth" data-i18n="nav.login">Đăng nhập</button>
         <button class="btn user-menu-btn" id="btnUserMenu" style="display: none;">
           <span class="user-avatar-dot"></span>
           <span id="navUsername">user</span>
           <span>▾</span>
         </button>
         <div class="user-dropdown" id="userDropdown">
-          <button class="user-dropdown-item" id="btnMenuAccount">My Account</button>
-          <button class="user-dropdown-item danger" id="btnMenuLogout">Logout</button>
+          <button class="user-dropdown-item" id="btnMenuAccount" data-i18n="nav.myAccount">Tài khoản của tôi</button>
+          <button class="user-dropdown-item danger" id="btnMenuLogout" data-i18n="nav.logout">Đăng xuất</button>
         </div>
       </div>
     </header>
@@ -49,12 +54,12 @@
       <section class="pane left-pane" id="leftPane">
         <div class="pane-header">
           <div class="tabs" id="leftTabs">
-            <button class="tab active" data-tab="description">Description</button>
-            <button class="tab" data-tab="solutions">Solutions</button>
+            <button class="tab active" data-tab="description" data-i18n="pane.description">Đề bài</button>
+            <button class="tab" data-tab="solutions" data-i18n="pane.solutions">Lời giải mẫu</button>
           </div>
           <div class="window-controls">
-            <button class="control-btn" data-action="collapse" data-target="leftPane" title="Collapse">—</button>
-            <button class="control-btn" data-action="maximize" data-target="leftPane" title="Maximize">⛶</button>
+            <button class="control-btn" data-action="collapse" data-target="leftPane" data-i18n-title="common.collapse" title="Thu gọn">—</button>
+            <button class="control-btn" data-action="maximize" data-target="leftPane" data-i18n-title="common.maximize" title="Phóng to">⛶</button>
           </div>
         </div>
         <div class="pane-body problem-content" id="leftBody">
@@ -70,20 +75,20 @@
         <!-- Top: Code Editor -->
         <section class="editor-pane" id="editorPane">
           <div class="pane-header">
-            <span style="font-weight: 600; color: #ffa116; display: flex; align-items: center; gap: 6px;">
-              ‹ / › Code
+            <span data-i18n="pane.code" style="font-weight: 600; color: #ffa116; display: flex; align-items: center; gap: 6px;">
+              ‹ / › Mã nguồn
             </span>
             <div class="window-controls">
-              <button class="control-btn" data-action="collapse" data-target="editorPane" title="Collapse">—</button>
-              <button class="control-btn" data-action="maximize" data-target="editorPane" title="Maximize">⛶</button>
+              <button class="control-btn" data-action="collapse" data-target="editorPane" data-i18n-title="common.collapse" title="Thu gọn">—</button>
+              <button class="control-btn" data-action="maximize" data-target="editorPane" data-i18n-title="common.maximize" title="Phóng to">⛶</button>
             </div>
           </div>
           <div class="editor-toolbar">
             <select class="select-dropdown" id="langSelect">
               <option value="C++">C++</option>
             </select>
-            <button class="btn" id="btnResetCode" style="height: 28px; padding: 0 8px; font-size: 12px;">↺ Reset</button>
-            <button class="btn" id="btnFormatCode" style="height: 28px; padding: 0 8px; font-size: 12px;">Format</button>
+            <button class="btn" id="btnResetCode" data-i18n="pane.resetCode" style="height: 28px; padding: 0 8px; font-size: 12px;">↺ Đặt lại</button>
+            <button class="btn" id="btnFormatCode" data-i18n="pane.formatCode" style="height: 28px; padding: 0 8px; font-size: 12px;">Định dạng</button>
             <div class="spacer"></div>
           </div>
           <div class="editor-container" id="editorContainer">
@@ -103,16 +108,16 @@
         <section class="console-pane" id="consolePane">
           <div class="pane-header">
             <div class="tabs" id="consoleTabs">
-              <button class="tab active" data-console="testcase">Testcase</button>
-              <button class="tab" data-console="result">Test Result</button>
+              <button class="tab active" data-console="testcase" data-i18n="pane.testcase">Testcase</button>
+              <button class="tab" data-console="result" data-i18n="pane.result">Kết quả chạy</button>
               <button class="tab" data-console="ai">
-                AI Feedback
+                <span data-i18n="pane.aiFeedback">Phân tích AI</span>
                 <span id="aiBadgeContainer"></span>
               </button>
             </div>
             <div class="window-controls">
-              <button class="control-btn" data-action="collapse" data-target="consolePane" title="Collapse">—</button>
-              <button class="control-btn" data-action="maximize" data-target="consolePane" title="Maximize">⛶</button>
+              <button class="control-btn" data-action="collapse" data-target="consolePane" data-i18n-title="common.collapse" title="Thu gọn">—</button>
+              <button class="control-btn" data-action="maximize" data-target="consolePane" data-i18n-title="common.maximize" title="Phóng to">⛶</button>
             </div>
           </div>
           <div class="console-body" id="consoleBody">
@@ -126,12 +131,41 @@
         <aside class="drawer-panel" id="drawerPanel">
           <div class="drawer-header">
             <div style="display: flex; align-items: center; justify-content: space-between;">
-              <strong style="font-size: 14px;">Problem List</strong>
+              <strong style="font-size: 14px;" data-i18n="drawer.title">Danh sách bài tập</strong>
               <button class="control-btn" id="btnCloseDrawer">✕</button>
             </div>
-            <input type="text" class="drawer-search-input" id="drawerSearch" placeholder="Search problem ID or title...">
+            <div class="drawer-progress-bar" id="drawerProgressBar">
+              <span data-i18n="status.learningProgress">Tiến độ học tập</span>:
+              <strong id="drawerProgressText">0 / 0</strong>
+            </div>
+            <input type="text" class="drawer-search-input" id="drawerSearch" data-i18n-placeholder="drawer.searchPlaceholder" placeholder="Tìm theo mã bài hoặc tiêu đề...">
+            <div class="drawer-status-tabs" id="drawerStatusTabs" role="tablist">
+              <button type="button" class="drawer-status-tab active" data-status-filter="all">
+                <span data-i18n="status.all">Tất cả</span> <span class="tab-count" id="countStatusAll">0</span>
+              </button>
+              <button type="button" class="drawer-status-tab" data-status-filter="not_started">
+                <span data-i18n="status.notStarted">Chưa làm</span> <span class="tab-count" id="countStatusNotStarted">0</span>
+              </button>
+              <button type="button" class="drawer-status-tab" data-status-filter="in_progress">
+                <span data-i18n="status.inProgress">Đang làm</span> <span class="tab-count" id="countStatusInProgress">0</span>
+              </button>
+              <button type="button" class="drawer-status-tab" data-status-filter="completed">
+                <span data-i18n="status.completed">Đã làm</span> <span class="tab-count" id="countStatusCompleted">0</span>
+              </button>
+            </div>
+            <select class="select-dropdown drawer-sort-select" id="drawerSort">
+              <option value="id_asc" data-i18n="drawer.sortDefault">Sắp xếp: Mã bài (tăng dần)</option>
+              <option value="id_desc" data-i18n="drawer.sortIdDesc">Sắp xếp: Mã bài (giảm dần)</option>
+              <option value="status_completed_first" data-i18n="drawer.sortCompletedFirst">Sắp xếp: Đã làm → Đang làm → Chưa làm</option>
+              <option value="status_not_started_first" data-i18n="drawer.sortNotStartedFirst">Sắp xếp: Chưa làm → Đang làm → Đã làm</option>
+            </select>
           </div>
           <div class="drawer-list" id="drawerList"></div>
+          <div class="drawer-pagination" id="drawerPagination">
+            <button type="button" class="btn" id="btnDrawerPrev" data-i18n="common.prev" style="height: 28px; font-size: 12px;">‹ Trước</button>
+            <span id="drawerPageInfo" style="font-size: 12px; color: var(--text-muted);">1 / 1</span>
+            <button type="button" class="btn" id="btnDrawerNext" data-i18n="common.next" style="height: 28px; font-size: 12px;">Sau ›</button>
+          </div>
         </aside>
       </div>
     </main>
@@ -141,31 +175,31 @@
       <div class="page-container">
         <div class="page-topbar">
           <div>
-            <h2 style="font-size: 20px; font-weight: 700;">My Account</h2>
-            <p style="font-size: 13px; color: var(--text-muted);">Manage your profile, password, and submission history</p>
+            <h2 style="font-size: 20px; font-weight: 700;" data-i18n="account.title">Tài khoản của tôi</h2>
+            <p style="font-size: 13px; color: var(--text-muted);" data-i18n="account.subtitle">Quản lý hồ sơ, mật khẩu và lịch sử nộp bài</p>
           </div>
-          <button class="btn" id="btnBackToIdeFromAccount">← Back to Web IDE</button>
+          <button class="btn" id="btnBackToIdeFromAccount" data-i18n="common.backToIde">← Quay lại Web IDE</button>
         </div>
 
         <div class="card-panel">
           <div class="card-title">
-            <span>Account Information</span>
+            <span data-i18n="account.infoTitle">Thông tin tài khoản</span>
             <div style="display: flex; gap: 8px;">
-              <button class="btn" id="btnOpenChangePassword">Change Password</button>
-              <button class="btn" id="btnAccountLogout" style="color: var(--red); border-color: rgba(255,77,79,0.4);">Logout</button>
+              <button class="btn" id="btnOpenChangePassword" data-i18n="account.changePwdBtn">Đổi mật khẩu</button>
+              <button class="btn" id="btnAccountLogout" data-i18n="nav.logout" style="color: var(--red); border-color: rgba(255,77,79,0.4);">Đăng xuất</button>
             </div>
           </div>
           <div class="account-info-grid">
             <div class="stat-box">
-              <div class="stat-label">Username</div>
+              <div class="stat-label" data-i18n="account.username">Tên đăng nhập</div>
               <div id="acctUsername" style="font-size: 16px; font-weight: 600;">—</div>
             </div>
             <div class="stat-box">
-              <div class="stat-label">Email</div>
+              <div class="stat-label" data-i18n="account.email">Email</div>
               <div id="acctEmail" style="font-size: 15px; color: var(--text-secondary);">—</div>
             </div>
             <div class="stat-box">
-              <div class="stat-label">Created At</div>
+              <div class="stat-label" data-i18n="account.createdAt">Ngày tạo</div>
               <div id="acctCreatedAt" style="font-size: 14px; color: var(--text-secondary);">—</div>
             </div>
           </div>
@@ -173,23 +207,23 @@
 
         <div class="card-panel">
           <div class="card-title">
-            <span>Submission Overview (Verified Compiler Results)</span>
+            <span data-i18n="account.overviewTitle">Tổng quan nộp bài (Kết quả biên dịch xác thực)</span>
           </div>
           <div class="stats-grid">
             <div class="stat-box">
-              <div class="stat-label">Total Submissions</div>
+              <div class="stat-label" data-i18n="account.statTotal">Tổng số bài nộp</div>
               <div class="stat-val" id="statTotal">0</div>
             </div>
             <div class="stat-box">
-              <div class="stat-label">Accepted</div>
+              <div class="stat-label" data-i18n="account.statAccepted">Accepted</div>
               <div class="stat-val" id="statAccepted" style="color: var(--green);">0</div>
             </div>
             <div class="stat-box">
-              <div class="stat-label">Incorrect</div>
+              <div class="stat-label" data-i18n="account.statIncorrect">Sai kết quả</div>
               <div class="stat-val" id="statIncorrect" style="color: var(--accent);">0</div>
             </div>
             <div class="stat-box">
-              <div class="stat-label">Compile Errors</div>
+              <div class="stat-label" data-i18n="account.statCompileError">Lỗi biên dịch</div>
               <div class="stat-val" id="statCompileErrors" style="color: var(--red);">0</div>
             </div>
           </div>
@@ -197,12 +231,12 @@
 
         <div class="card-panel">
           <div class="card-title">
-            <span>Submission History</span>
+            <span data-i18n="account.historyTitle">Lịch sử nộp bài</span>
           </div>
           <div class="history-controls">
-            <input type="text" class="form-input" id="histSearch" placeholder="Search problem ID..." style="min-width: 200px;">
+            <input type="text" class="form-input" id="histSearch" data-i18n-placeholder="account.searchPlaceholder" placeholder="Tìm theo mã bài..." style="min-width: 200px;">
             <select class="select-dropdown" id="histStatusFilter" style="height: 36px;">
-              <option value="">All Statuses</option>
+              <option value="" data-i18n="account.allStatuses">Tất cả trạng thái</option>
               <option value="completed">completed</option>
               <option value="compile_error">compile_error</option>
               <option value="partial_error">partial_error</option>
@@ -210,34 +244,34 @@
               <option value="processing">processing</option>
             </select>
             <select class="select-dropdown" id="histSort" style="height: 36px;">
-              <option value="newest">Newest First</option>
-              <option value="oldest">Oldest First</option>
+              <option value="newest" data-i18n="account.newestFirst">Mới nhất trước</option>
+              <option value="oldest" data-i18n="account.oldestFirst">Cũ nhất trước</option>
             </select>
-            <button class="btn" id="btnHistRefresh" style="height: 36px;">↻ Refresh</button>
+            <button class="btn" id="btnHistRefresh" data-i18n="common.refresh" style="height: 36px;">↻ Làm mới</button>
           </div>
           <div id="histAlert" class="form-alert"></div>
           <div style="overflow-x: auto;">
             <table class="history-table">
               <thead>
                 <tr>
-                  <th>ID</th>
-                  <th>Problem</th>
-                  <th>Submitted At</th>
-                  <th>Verdict</th>
-                  <th>Compile / Pipeline</th>
-                  <th>Action</th>
+                  <th data-i18n="account.colId">ID</th>
+                  <th data-i18n="account.colProblem">Bài tập</th>
+                  <th data-i18n="account.colSubmittedAt">Thời gian nộp</th>
+                  <th data-i18n="account.colVerdict">Kết quả</th>
+                  <th data-i18n="account.colPipeline">Biên dịch / Pipeline</th>
+                  <th data-i18n="account.colAction">Thao tác</th>
                 </tr>
               </thead>
               <tbody id="histTableBody">
-                <tr><td colspan="6" style="color: var(--text-muted); text-align: center;">No submissions yet.</td></tr>
+                <tr><td colspan="6" data-i18n="account.emptyHistory" style="color: var(--text-muted); text-align: center;">Chưa có lịch sử nộp bài nào.</td></tr>
               </tbody>
             </table>
           </div>
           <div style="display: flex; align-items: center; justify-content: space-between; margin-top: 12px;">
-            <span id="histPageInfo" style="font-size: 12.5px; color: var(--text-muted);">Page 1</span>
+            <span id="histPageInfo" style="font-size: 12.5px; color: var(--text-muted);">Trang 1</span>
             <div style="display: flex; gap: 8px;">
-              <button class="btn" id="btnHistPrev">‹ Prev</button>
-              <button class="btn" id="btnHistNext">Next ›</button>
+              <button class="btn" id="btnHistPrev" data-i18n="common.prev">‹ Trước</button>
+              <button class="btn" id="btnHistNext" data-i18n="common.next">Sau ›</button>
             </div>
           </div>
         </div>
@@ -245,10 +279,10 @@
         <!-- Admin-Only: Error Taxonomy, Owen Verification & Label-based RAG Management -->
         <div class="card-panel" id="adminManagementSection" style="display: none; border-color: rgba(255, 161, 22, 0.4);">
           <div class="card-title">
-            <span>Admin: Error Taxonomy, Verification &amp; Label-based RAG</span>
+            <span data-i18n="admin.title">Quản trị: Từ điển lỗi, Kiểm duyệt Owen &amp; Tài liệu RAG</span>
             <div style="display: flex; gap: 8px;">
-              <button class="btn btn-run" id="btnAdminTabLabels" style="height: 30px; font-size: 12px;">Labels &amp; RAG</button>
-              <button class="btn" id="btnAdminTabVerify" style="height: 30px; font-size: 12px;">Verify Annotations</button>
+              <button class="btn btn-run" id="btnAdminTabLabels" data-i18n="admin.tabLabels" style="height: 30px; font-size: 12px;">Nhãn lỗi &amp; RAG</button>
+              <button class="btn" id="btnAdminTabVerify" data-i18n="admin.tabVerify" style="height: 30px; font-size: 12px;">Kiểm duyệt nhãn Owen</button>
             </div>
           </div>
           <div id="adminAlert" class="form-alert"></div>
@@ -256,20 +290,20 @@
           <!-- Sub-panel 1: Labels & RAG -->
           <div id="adminLabelsPanel">
             <div style="display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap;">
-              <input type="text" class="form-input" id="adminLabelSearch" placeholder="Filter labels..." style="min-width: 220px;">
-              <button class="btn" id="btnAdminRefreshLabels" style="height: 34px;">↻ Refresh Labels</button>
+              <input type="text" class="form-input" id="adminLabelSearch" data-i18n-placeholder="admin.filterLabelsPlaceholder" placeholder="Lọc nhãn lỗi..." style="min-width: 220px;">
+              <button class="btn" id="btnAdminRefreshLabels" data-i18n="admin.refreshLabels" style="height: 34px;">↻ Làm mới nhãn</button>
             </div>
             <div style="overflow-x: auto; max-height: 280px; overflow-y: auto;">
               <table class="history-table">
                 <thead>
                   <tr>
-                    <th>Label ID</th>
-                    <th>Tên tiếng Việt</th>
-                    <th>Name (EN)</th>
-                    <th>RAG Docs</th>
-                    <th>Verified</th>
-                    <th>Status</th>
-                    <th>Action</th>
+                    <th data-i18n="admin.colLabelId">Mã nhãn</th>
+                    <th data-i18n="admin.colNameVi">Tên tiếng Việt</th>
+                    <th data-i18n="admin.colNameEn">Tên tiếng Anh</th>
+                    <th data-i18n="admin.colRagDocs">Tài liệu RAG</th>
+                    <th data-i18n="admin.colVerified">Đã duyệt</th>
+                    <th data-i18n="admin.colStatus">Trạng thái</th>
+                    <th data-i18n="admin.colAction">Thao tác</th>
                   </tr>
                 </thead>
                 <tbody id="adminLabelsTableBody"></tbody>
@@ -285,20 +319,20 @@
               <div id="adminSelectedLabelInfo" style="font-size: 12.5px; color: var(--text-secondary); margin-bottom: 12px;"></div>
 
               <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; flex-wrap: wrap; gap: 8px;">
-                <strong style="font-size: 13px;">RAG Documents (Isolated to this Label)</strong>
+                <strong style="font-size: 13px;" data-i18n="admin.ragDocsHeader">Tài liệu RAG (Cô lập theo nhãn này)</strong>
                 <div style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap;">
-                  <input type="text" class="form-input" id="adminRagSearch" placeholder="Search docs..." style="height: 30px; width: 160px;">
-                  <button class="btn" id="btnAdminRagSearch" style="height: 30px; font-size: 12px;">Search</button>
+                  <input type="text" class="form-input" id="adminRagSearch" data-i18n-placeholder="admin.ragSearchPlaceholder" placeholder="Tìm tài liệu..." style="height: 30px; width: 160px;">
+                  <button class="btn" id="btnAdminRagSearch" data-i18n="common.search" style="height: 30px; font-size: 12px;">Tìm kiếm</button>
                   <input type="file" id="adminRagFileInput" accept=".txt,.md,.docx,.pdf" style="font-size: 12px;">
-                  <button class="btn btn-submit" id="btnAdminRagUpload" style="height: 30px; font-size: 12px;">Upload File</button>
+                  <button class="btn btn-submit" id="btnAdminRagUpload" data-i18n="admin.uploadFile" style="height: 30px; font-size: 12px;">Tải tệp lên</button>
                 </div>
               </div>
               <div style="display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; padding: 8px; background: #141414; border-radius: 6px;">
                 <div style="display: flex; gap: 8px;">
-                  <input type="text" class="form-input" id="adminRagDocFilename" placeholder="New doc filename (e.g. edge_cases.md)" style="flex: 1;">
-                  <button class="btn btn-run" id="btnAdminRagCreateText" style="height: 32px; font-size: 12px;">+ Add Markdown Doc</button>
+                  <input type="text" class="form-input" id="adminRagDocFilename" data-i18n-placeholder="admin.docFilenamePlaceholder" placeholder="Tên tệp mới (vd: edge_cases.md)" style="flex: 1;">
+                  <button class="btn btn-run" id="btnAdminRagCreateText" data-i18n="admin.addMdDoc" style="height: 32px; font-size: 12px;">+ Thêm tài liệu Markdown</button>
                 </div>
-                <textarea class="field-textarea" id="adminRagDocContent" placeholder="Document markdown/text content..." style="min-height: 70px;"></textarea>
+                <textarea class="field-textarea" id="adminRagDocContent" data-i18n-placeholder="admin.docContentPlaceholder" placeholder="Nội dung tài liệu markdown/text..." style="min-height: 70px;"></textarea>
               </div>
               <div id="adminRagDocsList" style="display: flex; flex-direction: column; gap: 8px;"></div>
             </div>
@@ -308,15 +342,15 @@
           <div id="adminVerifyPanel" style="display: none;">
             <div style="display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; align-items: center;">
               <select class="select-dropdown" id="adminVerifyStatusFilter" style="height: 34px;">
-                <option value="">All Statuses</option>
+                <option value="" data-i18n="account.allStatuses">Tất cả trạng thái</option>
                 <option value="PENDING_REVIEW" selected>PENDING_REVIEW</option>
                 <option value="VERIFIED">VERIFIED</option>
                 <option value="UNCERTAIN">UNCERTAIN</option>
                 <option value="REJECTED">REJECTED</option>
                 <option value="UNKNOWN">UNKNOWN</option>
               </select>
-              <button class="btn" id="btnAdminRefreshAnnotations" style="height: 34px;">↻ Refresh</button>
-              <button class="btn btn-run" id="btnAdminExportVerified" style="height: 34px;">Export Verified Dataset</button>
+              <button class="btn" id="btnAdminRefreshAnnotations" data-i18n="common.refresh" style="height: 34px;">↻ Làm mới</button>
+              <button class="btn btn-run" id="btnAdminExportVerified" data-i18n="admin.exportVerified" style="height: 34px;">Xuất dữ liệu đã duyệt</button>
             </div>
             <div id="adminVerifyList" style="display: flex; flex-direction: column; gap: 10px;"></div>
           </div>
@@ -329,12 +363,12 @@
       <div class="page-container">
         <div class="page-topbar">
           <div>
-            <h2 id="detailHeading" style="font-size: 20px; font-weight: 700;">Submission Detail</h2>
-            <p id="detailSubheading" style="font-size: 13px; color: var(--text-muted);">Loading...</p>
+            <h2 id="detailHeading" style="font-size: 20px; font-weight: 700;" data-i18n="detail.title">Chi tiết bài nộp</h2>
+            <p id="detailSubheading" style="font-size: 13px; color: var(--text-muted);" data-i18n="common.loading">Đang tải...</p>
           </div>
           <div style="display: flex; gap: 8px;">
-            <button class="btn" id="btnBackToAccount">← My Account</button>
-            <button class="btn" id="btnBackToIdeFromDetail">Web IDE</button>
+            <button class="btn" id="btnBackToAccount" data-i18n="detail.backToAccount">← Tài khoản của tôi</button>
+            <button class="btn" id="btnBackToIdeFromDetail" data-i18n="common.webIde">Web IDE</button>
           </div>
         </div>
 
@@ -342,7 +376,7 @@
 
         <div class="card-panel">
           <div class="card-title">
-            <span>Verified Compiler &amp; Execution Result</span>
+            <span data-i18n="detail.compilerTitle">Kết quả Biên dịch &amp; Thực thi (Đã xác thực)</span>
             <span id="detailVerifiedBadge" class="status-pill">—</span>
           </div>
           <div id="detailCompilerBox" style="font-size: 13px; color: var(--text-secondary);"></div>
@@ -350,19 +384,19 @@
 
         <div class="card-panel">
           <div class="card-title">
-            <span>Owen Error Classification &amp; Label-based RAG Report (Unverified Automated Analysis)</span>
+            <span data-i18n="detail.owenTitle">Phân loại lỗi Owen &amp; Báo cáo RAG (Phân tích tự động chưa kiểm chứng)</span>
             <span id="detailModelVersions" style="font-size: 12px; color: var(--text-muted);"></span>
           </div>
           <div id="detailModelsGrid"></div>
         </div>
 
         <div class="card-panel" id="detailErrorSummaryCard" style="display: none;">
-          <div class="card-title"><span>Error Summary</span></div>
+          <div class="card-title"><span data-i18n="detail.errorSummaryTitle">Tóm tắt lỗi</span></div>
           <pre id="detailErrorSummary" class="code-readonly" style="color: #ff9c9e; white-space: pre-wrap;"></pre>
         </div>
 
         <div class="card-panel">
-          <div class="card-title"><span>Submitted Source Code</span></div>
+          <div class="card-title"><span data-i18n="detail.sourceCodeTitle">Mã nguồn đã nộp</span></div>
           <div id="detailSourceCode" class="code-readonly"></div>
         </div>
       </div>
@@ -373,8 +407,8 @@
       <div class="modal-card">
         <div class="modal-header">
           <div class="modal-tabs">
-            <button class="modal-tab active" id="tabLoginBtn" data-auth-tab="login">Login</button>
-            <button class="modal-tab" id="tabRegisterBtn" data-auth-tab="register">Register</button>
+            <button class="modal-tab active" id="tabLoginBtn" data-auth-tab="login" data-i18n="auth.loginTab">Đăng nhập</button>
+            <button class="modal-tab" id="tabRegisterBtn" data-auth-tab="register" data-i18n="auth.registerTab">Đăng ký</button>
           </div>
           <button class="control-btn" id="btnCloseAuthModal">✕</button>
         </div>
@@ -384,40 +418,40 @@
           <!-- Login Form -->
           <form id="loginForm" style="display: flex; flex-direction: column; gap: 12px;">
             <div class="form-group">
-              <label class="form-label" for="loginIdentifier">Username or Email</label>
+              <label class="form-label" for="loginIdentifier" data-i18n="auth.identifierLabel">Tên đăng nhập hoặc Email</label>
               <input class="form-input" id="loginIdentifier" type="text" autocomplete="username" required>
             </div>
             <div class="form-group">
-              <label class="form-label" for="loginPassword">Password</label>
+              <label class="form-label" for="loginPassword" data-i18n="auth.passwordLabel">Mật khẩu</label>
               <input class="form-input" id="loginPassword" type="password" autocomplete="current-password" required>
             </div>
-            <button class="btn btn-submit" id="btnLoginSubmit" type="submit" style="justify-content: center; height: 38px;">Login</button>
+            <button class="btn btn-submit" id="btnLoginSubmit" type="submit" data-i18n="auth.loginBtn" style="justify-content: center; height: 38px;">Đăng nhập</button>
             <div style="font-size: 12.5px; color: var(--text-muted); text-align: center;">
-              Don't have an account? <a href="#" id="linkToRegister" style="color: var(--accent);">Register</a>
+              <span data-i18n="auth.noAccount">Chưa có tài khoản?</span> <a href="#" id="linkToRegister" data-i18n="auth.goRegister" style="color: var(--accent);">Đăng ký ngay</a>
             </div>
           </form>
 
           <!-- Register Form -->
           <form id="registerForm" style="display: none; flex-direction: column; gap: 12px;">
             <div class="form-group">
-              <label class="form-label" for="regUsername">Username (3-32 chars: letters, digits, _, -)</label>
+              <label class="form-label" for="regUsername" data-i18n="auth.regUsernameLabel">Tên đăng nhập (3-32 ký tự: chữ cái, số, _, -)</label>
               <input class="form-input" id="regUsername" type="text" autocomplete="username" required>
             </div>
             <div class="form-group">
-              <label class="form-label" for="regEmail">Email (optional)</label>
+              <label class="form-label" for="regEmail" data-i18n="auth.regEmailLabel">Email (tùy chọn)</label>
               <input class="form-input" id="regEmail" type="email" autocomplete="email">
             </div>
             <div class="form-group">
-              <label class="form-label" for="regPassword">Password (min 8 chars, letters &amp; digits)</label>
+              <label class="form-label" for="regPassword" data-i18n="auth.regPasswordLabel">Mật khẩu (tối thiểu 8 ký tự, gồm chữ &amp; số)</label>
               <input class="form-input" id="regPassword" type="password" autocomplete="new-password" required>
             </div>
             <div class="form-group">
-              <label class="form-label" for="regConfirmPassword">Confirm Password</label>
+              <label class="form-label" for="regConfirmPassword" data-i18n="auth.regConfirmLabel">Xác nhận mật khẩu</label>
               <input class="form-input" id="regConfirmPassword" type="password" autocomplete="new-password" required>
             </div>
-            <button class="btn btn-submit" id="btnRegisterSubmit" type="submit" style="justify-content: center; height: 38px;">Create Account</button>
+            <button class="btn btn-submit" id="btnRegisterSubmit" type="submit" data-i18n="auth.createAccountBtn" style="justify-content: center; height: 38px;">Tạo tài khoản</button>
             <div style="font-size: 12.5px; color: var(--text-muted); text-align: center;">
-              Already have an account? <a href="#" id="linkToLogin" style="color: var(--accent);">Login</a>
+              <span data-i18n="auth.hasAccount">Đã có tài khoản?</span> <a href="#" id="linkToLogin" data-i18n="auth.goLogin" style="color: var(--accent);">Đăng nhập</a>
             </div>
           </form>
         </div>
@@ -428,31 +462,34 @@
     <div class="modal-backdrop" id="changePasswordModal">
       <div class="modal-card">
         <div class="modal-header">
-          <strong style="font-size: 14px;">Change Password</strong>
+          <strong style="font-size: 14px;" data-i18n="changePwd.title">Đổi mật khẩu</strong>
           <button class="control-btn" id="btnCloseChangePwdModal">✕</button>
         </div>
         <div class="modal-body">
           <div id="changePwdAlert" class="form-alert"></div>
           <form id="changePasswordForm" style="display: flex; flex-direction: column; gap: 12px;">
             <div class="form-group">
-              <label class="form-label" for="curPwd">Current Password</label>
+              <label class="form-label" for="curPwd" data-i18n="changePwd.current">Mật khẩu hiện tại</label>
               <input class="form-input" id="curPwd" type="password" autocomplete="current-password" required>
             </div>
             <div class="form-group">
-              <label class="form-label" for="newPwd">New Password (min 8 chars, letters &amp; digits)</label>
+              <label class="form-label" for="newPwd" data-i18n="changePwd.new">Mật khẩu mới (tối thiểu 8 ký tự, gồm chữ &amp; số)</label>
               <input class="form-input" id="newPwd" type="password" autocomplete="new-password" required>
             </div>
             <div class="form-group">
-              <label class="form-label" for="confirmNewPwd">Confirm New Password</label>
+              <label class="form-label" for="confirmNewPwd" data-i18n="changePwd.confirm">Xác nhận mật khẩu mới</label>
               <input class="form-input" id="confirmNewPwd" type="password" autocomplete="new-password" required>
             </div>
-            <button class="btn btn-submit" id="btnChangePwdSubmit" type="submit" style="justify-content: center; height: 38px;">Update Password</button>
+            <button class="btn btn-submit" id="btnChangePwdSubmit" type="submit" data-i18n="changePwd.submit" style="justify-content: center; height: 38px;">Cập nhật mật khẩu</button>
           </form>
         </div>
       </div>
     </div>
   </div>
 
+  <script src="/static/js/i18n/locales/vi.js"></script>
+  <script src="/static/js/i18n/locales/en.js"></script>
+  <script src="/static/js/i18n/index.js"></script>
   <script src="/static/js/editor.js"></script>
   <script src="/static/js/app.js"></script>
 </body>

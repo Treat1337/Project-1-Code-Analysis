@@ -117,15 +117,19 @@ def build_owen_annotation_prompt(
     compiler_diagnostics: str = "",
     problem_description: str = "",
     db_path: Path | None = None,
+    output_language: str = "vi",
 ) -> str:
     taxonomy_text = get_taxonomy_summary_for_prompt(db_path=db_path)
     numbered = _numbered_code(source_code[:6000])
     diag_block = compiler_diagnostics.strip()[:1500] or "(none)"
     desc_block = problem_description.strip()[:1500] or "(not provided)"
+    target_lang = "English" if (output_language or "").strip().lower() == "en" else "Vietnamese"
 
     return (
         "You are Owen, a strict static and semantic C/C++ code error analyzer.\n"
-        "Analyze the submission below and return ONLY valid JSON matching the required schema.\n\n"
+        "Analyze the submission below and return ONLY valid JSON matching the required schema.\n"
+        f"Output language: {target_lang}.\n"
+        f"Write `explanation` and `suggested_fix` in {target_lang}. Keep all `label_id` values, technical identifiers, variable/function names, and C++ code snippets unchanged.\n\n"
         "MANDATORY RULES:\n"
         "1. Only assign a label when there is concrete evidence in the source code or compiler diagnostics.\n"
         "2. Do NOT infer errors solely from variable names.\n"
@@ -333,6 +337,7 @@ def annotate_submission(
     llm_caller: Any = None,
     db_path: Path | None = None,
     save_to_db: bool = True,
+    output_language: str = "vi",
 ) -> dict[str, Any]:
     """Analyze a single submission with Owen, validate against taxonomy, and persist."""
     ensure_schema(db_path)
@@ -344,6 +349,7 @@ def annotate_submission(
         compiler_diagnostics=compiler_diagnostics,
         problem_description=problem_description,
         db_path=db_path,
+        output_language=output_language,
     )
     caller = llm_caller or call_owen_llm
     raw_text, model_name = caller(prompt)

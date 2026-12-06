@@ -3,8 +3,32 @@ __pycache__/
 .pytest_cache/
 .streamlit/
 .env
+.env.*
+!.env.example
+!.env.*.example
+!**/.env.example
+!**/.env.*.example
 *.py[cod]
 .vscode/
+
+# Local credentials and private keys
+.aws/
+.ssh/
+.netrc
+.pypirc
+.git-credentials
+credentials.json
+service-account*.json
+id_rsa
+id_ed25519
+id_ecdsa
+id_dsa
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
 
 # Project CodeNet source submissions are too large for a normal Git repository.
 # Keep only the Project CodeNet README trackable in Dataset.
