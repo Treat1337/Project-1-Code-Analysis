@@ -19,6 +19,7 @@ Dataset/codenet_verdicts_50pct.csv
 Dataset\codenet_verdicts_smoke.csv
 Dataset\codenet_verdicts.csv
 Dataset\knowledge.json
+artifacts/*
 # Temporary directories
 temp/
 *.tmp
