@@ -88,9 +88,14 @@ AI_BASE_URL: str = os.getenv("AI_BASE_URL", "https://api.openai.com/v1").rstrip(
 AI_MODEL: str = os.getenv("AI_MODEL", "gpt-4o-mini")
 
 # ---------------------------------------------------------------------------
-# Docker runner
+# Docker runner & sandbox policy
 # ---------------------------------------------------------------------------
+APP_ENV: str = os.getenv("APP_ENV", "development").strip().lower()
 RUNNER_IMAGE: str = os.getenv("RUNNER_IMAGE", "code-analysis-runner:latest")
+ALLOW_LOCAL_EXECUTION_FALLBACK: bool = os.getenv(
+    "ALLOW_LOCAL_EXECUTION_FALLBACK",
+    "false" if APP_ENV == "production" else "true",
+).strip().lower() in {"1", "true", "yes"}
 
 # ---------------------------------------------------------------------------
 # Code execution limits

@@ -31,6 +31,7 @@ func NewRouter(deps Dependencies) http.Handler {
 	csrfProtect := middleware.CSRFProtect(deps.Config.CookieName, deps.Config.CSRFCookieName)
 
 	mux.HandleFunc("GET /healthz", deps.HealthHandler.Healthz)
+	mux.HandleFunc("GET /api/health", deps.HealthHandler.Healthz)
 	mux.HandleFunc("GET /api/auth/csrf", deps.AuthHandler.CSRF)
 
 	mux.Handle("POST /api/auth/register", registerLimiter.Middleware(http.HandlerFunc(deps.AuthHandler.Register)))

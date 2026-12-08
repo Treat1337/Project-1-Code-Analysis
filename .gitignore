@@ -61,3 +61,4 @@ backend/loadtest_run/
 # Local documentation and reports
 /docs/
 /reports/
+/report_research/

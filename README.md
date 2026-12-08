@@ -167,7 +167,7 @@ go run ./cmd/server
 Mở trình duyệt tại: **http://127.0.0.1:8000**
 
 > SQLite database được tạo tự động tại `backend/data/code_analysis.db` khi Go Backend khởi động lần đầu.  
-> Backup được lưu tại `backend/backups/` (định kỳ 6 giờ).
+> Backup được lưu tại `backend/backups/` (mặc định mỗi 60 phút qua `BACKUP_INTERVAL_MINUTES=60`).
 
 ---
 
@@ -227,7 +227,7 @@ Nhấn **username** → **Logout**.
 
 | Method | Endpoint | Auth | Mô tả |
 |--------|----------|------|-------|
-| `GET` | `/api/health` | Không | Kiểm tra trạng thái |
+| `GET` | `/api/health` (và `/healthz`) | Không | Kiểm tra trạng thái |
 | `GET` | `/api/auth/csrf` | Không | Lấy CSRF token |
 | `POST` | `/api/auth/register` | Không | Đăng ký tài khoản |
 | `POST` | `/api/auth/login` | Không | Đăng nhập |
@@ -281,7 +281,7 @@ Nhãn chính sử dụng đúng tám ID verdict hiện có: `accepted`, `compile
 
 **Vị trí:** `backend/data/code_analysis.db`  
 **Chế độ:** WAL (Write-Ahead Logging) — hiệu năng cao cho đọc/ghi đồng thời  
-**Backup:** `backend/backups/backup_<timestamp>.db` (tự động mỗi 6 giờ)
+**Backup:** `backend/backups/backup_<timestamp>.db` (mặc định mỗi 60 phút qua `BACKUP_INTERVAL_MINUTES=60`)
 
 ### Schema
 
@@ -329,7 +329,7 @@ CREATE TABLE submissions (
 |-----------|---------|
 | **Mật khẩu** | Argon2id (m=64 MiB, t=3, p=2) — không lưu plaintext |
 | **Session Token** | 32 bytes `crypto/rand`, hashed SHA-256/HMAC trong DB |
-| **Cookie** | `HttpOnly`, `SameSite=Strict`, `Secure=true` trong production |
+| **Cookie** | `HttpOnly`, `SameSite=Lax` (mặc định, cấu hình qua `COOKIE_SAMESITE`), `Secure=true` trong production |
 | **CSRF** | Double-submit cookie pattern — header `X-CSRF-Token` bắt buộc cho POST/PUT/DELETE |
 | **Rate Limiting** | 5 login/phút, 10 register/phút mỗi IP (in-memory) |
 | **Giới hạn code** | Tối đa 65 536 bytes, body 1 MiB |
@@ -344,13 +344,13 @@ CREATE TABLE submissions (
 
 | Giới hạn | Mô tả |
 |---------|-------|
-| **Docker** | Nếu Docker daemon không chạy, `server.py` gọi `g++` trực tiếp qua subprocess — không có sandbox cô lập |
+| **Docker** | Khi `APP_ENV=production` (hoặc `ALLOW_LOCAL_EXECUTION_FALLBACK=false`), `/api/run` trả HTTP `503` nếu Docker sandbox không sẵn sàng; ở `development` mới cho phép fallback `g++` cục bộ |
 | **HTTPS** | Development dùng HTTP; đặt `COOKIE_SECURE=true` và cấu hình reverse proxy (nginx/caddy) cho production |
 | **Rate limiter** | In-memory, reset khi khởi động lại; không hỗ trợ distributed rate limiting |
 | **Email** | Đăng ký không xác minh email |
 | **Session** | Đổi mật khẩu không tự động thu hồi các session khác |
 | **AI predictions** | Kết quả ASTNN/CodeBERT/CodeClassifier được đánh dấu *experimental* — không dùng để xác định Accepted/Rejected chính thức |
-| **CORS server.py** | `/api/run` và `/api/ai-feedback` của `server.py` gốc dùng `allow_origins=["*"]` (không thay đổi để giữ tương thích) |
+| **CORS server.py** | `server.py` chỉ là wrapper re-export `app.main:app`, dùng `allow_origin_regex=^https?://(localhost\|127\.0\.0\.1)(:\d+)?$` với `allow_credentials=True` |
 | **E2E browser test** | Chưa có kiểm thử tự động end-to-end trong trình duyệt; toàn bộ tính năng đã kiểm thử qua unit test + integration test của Go Backend |
 
 ---
@@ -374,13 +374,14 @@ Code_Analysis/
 │   │   ├── repositories/
 │   │   ├── routes/
 │   │   └── services/
-│   ├── migrations/             # SQL migrations (001–003)
+│   ├── migrations/             # SQL migrations (001–007)
 │   ├── tests/                  # Integration tests
 │   ├── data/                   # SQLite database (tự tạo)
 │   ├── backups/                # Backup tự động
 │   ├── .env                    # Cấu hình (không commit)
 │   └── .env.example            # Template cấu hình
-├── artifacts/code-models/      # Model weights AI
+├── models/                     # Active ML checkpoints (ASTNN, CodeBERT, CodeClassifier 5-class)
+├── artifacts/code-models/      # Experimental ML checkpoints (Config A/B, legacy 8-class)
 ├── start_all.py                # Script khởi động tất cả dịch vụ
 ├── requirements.txt
 └── README.md

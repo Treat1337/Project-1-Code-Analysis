@@ -21,7 +21,7 @@ from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException
 
-from app.config import TEMP_DIR
+from app.config import ALLOW_LOCAL_EXECUTION_FALLBACK, TEMP_DIR
 from app.schemas.schemas import AnalyzeRequest, ApiRunRequest, RunRequest
 from app.services.testcase_loader import resolve_test_cases, valid_problem_id
 from app.services.cpp_runner import (
@@ -525,7 +525,15 @@ def api_run(request: ApiRunRequest) -> dict[str, Any]:
             }
 
         docker_res = _execute_cpp_via_docker(request.code, test_cases) if is_cpp else None
-        result = docker_res if docker_res is not None else _execute_batch_local(request.language, request.code, test_cases)
+        if docker_res is not None:
+            result = docker_res
+        elif not ALLOW_LOCAL_EXECUTION_FALLBACK:
+            raise HTTPException(
+                status_code=503,
+                detail="Docker sandbox is unavailable and local host execution fallback is disabled.",
+            )
+        else:
+            result = _execute_batch_local(request.language, request.code, test_cases)
         result["test_case_source"] = resolution.source
         return result
 
@@ -560,6 +568,12 @@ def api_run(request: ApiRunRequest) -> dict[str, Any]:
                     "duration_ms": docker_res["duration_ms"],
                     "execution_mode": "docker",
                 }
+
+    if not ALLOW_LOCAL_EXECUTION_FALLBACK:
+        raise HTTPException(
+            status_code=503,
+            detail="Docker sandbox is unavailable and local host execution fallback is disabled.",
+        )
 
     return _execute_code_single(request.language, request.code, stdin_input, expected_output)
 

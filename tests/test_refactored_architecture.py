@@ -33,13 +33,13 @@ from app.main import (
     app,
     serve_index,
     health,
-    classifier,
-    codebert_model,
-    astnn_model,
 )
 from app.api.problems import api_problem_list, api_problem_detail
 from app.api.judge import api_run
-from app.api.ai import predict_models
+from app.api.ai import (
+    predict_models,
+    _load_predictor,
+)
 from app.schemas.schemas import ApiRunRequest, ClassifyRequest
 from app.services.dataset_loader import valid_problem_id, extract_title, sanitize_problem_html
 
@@ -97,9 +97,11 @@ class ApiEndpointsTests(unittest.TestCase):
     def test_health_endpoint(self) -> None:
         data = health()
         self.assertEqual(data.get("status"), "ok")
-        self.assertIn("classifier", data)
-        self.assertIn("models", data)
+        self.assertIn("pipeline_version", data)
+        self.assertIn("taxonomy_version", data)
+        self.assertIn("active_labels_count", data)
         self.assertIn("runner", data)
+        self.assertIn("owen", data)
 
     def test_get_problems_list(self) -> None:
         import tempfile
@@ -162,6 +164,7 @@ class ApiEndpointsTests(unittest.TestCase):
             problem_description="Multiply by two",
             sample_input="3",
             sample_output="6",
+            stage="models",
         )
         data = predict_models(req)
         self.assertIn("codeclassifier", data)
@@ -172,7 +175,9 @@ class ApiEndpointsTests(unittest.TestCase):
 
 class MLModelsInferenceTests(unittest.TestCase):
     def test_classifier_is_available_and_predicts(self) -> None:
+        classifier, labels, _ = _load_predictor("codeclassifier")
         self.assertTrue(classifier.available)
+        self.assertGreater(len(labels), 0)
         result = classifier.predict("int main() { return 0; }")
         self.assertTrue(result.get("available"))
         self.assertIn("label", result)
@@ -180,8 +185,12 @@ class MLModelsInferenceTests(unittest.TestCase):
 
     def test_neural_models_status(self) -> None:
         # Check ASTNN and CodeBERT availability
+        codebert_model, codebert_labels, _ = _load_predictor("codebert")
+        astnn_model, astnn_labels, _ = _load_predictor("astnn")
         self.assertIsNotNone(codebert_model)
         self.assertIsNotNone(astnn_model)
+        self.assertGreater(len(codebert_labels), 0)
+        self.assertGreater(len(astnn_labels), 0)
         codebert_res = codebert_model.predict("int main() { return 0; }")
         self.assertTrue(codebert_res.get("available"))
         astnn_res = astnn_model.predict("int main() { return 0; }")
