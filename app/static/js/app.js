@@ -23,6 +23,8 @@
       aiError: "",
       aiErrorKey: "",
       aiCache: {},
+      aiAbortController: null,
+      aiRequestSeq: 0,
       user: null,
       csrfToken: "",
       historyPage: 1,
@@ -136,7 +138,19 @@ int main() {
       }
     }
 
+    function cancelPendingAiRequest() {
+      if (state.aiAbortController) {
+        try { state.aiAbortController.abort(); } catch (_) {}
+        state.aiAbortController = null;
+      }
+      state.aiRequestSeq += 1;
+      state.aiLoading = false;
+      const aiBtn = document.getElementById("btnAiAnalysis");
+      if (aiBtn) aiBtn.disabled = false;
+    }
+
     async function loadProblem(problemId) {
+      cancelPendingAiRequest();
       resetProblemTimer(problemId);
       state.currentProblemId = problemId;
       topProblemId.textContent = problemId;
@@ -180,6 +194,7 @@ int main() {
 
         // Reset execution results & AI feedback
         state.lastRunResult = null;
+        state.lastSubmissionAnalysis = null;
         state.aiMode = "";
         state.aiReport = null;
         state.aiFeedback = "";
@@ -772,6 +787,11 @@ int main() {
 
       const curCase = state.cases[state.activeCaseIndex] || {};
       const stderr = state.lastRunResult?.stderr || "";
+      const targetProblemId = state.currentProblemId;
+      const reqSeq = ++state.aiRequestSeq;
+      const controller = new AbortController();
+      state.aiAbortController = controller;
+      const timeoutId = setTimeout(() => controller.abort("timeout"), 185000);
 
       try {
         const payload = {
@@ -792,20 +812,41 @@ int main() {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: "{}",
+            signal: controller.signal,
           });
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          if (!res.ok) {
+            const errBody = await res.json().catch(() => ({}));
+            throw new Error(errBody.error || errBody.detail || `HTTP ${res.status}`);
+          }
           data = await res.json();
         } else {
           const res = await fetch(`${API_BASE}/api/analysis/owen-rag`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload),
+            signal: controller.signal,
           });
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          if (!res.ok) {
+            const errBody = await res.json().catch(() => ({}));
+            throw new Error(errBody.error || errBody.detail || `HTTP ${res.status}`);
+          }
           data = await res.json();
         }
-        if (data.analysis_status === "error" || data.error) {
-          throw new Error(data.error || data.overall_assessment || t("ai.unavailable"));
+        if (reqSeq !== state.aiRequestSeq || state.currentProblemId !== targetProblemId) {
+          return;
+        }
+        if (
+          data.analysis_status === "error" ||
+          data.error ||
+          data.owen_rag?.analysis_status === "error" ||
+          data.owen_rag?.error
+        ) {
+          throw new Error(
+            data.error ||
+            data.owen_rag?.error ||
+            data.overall_assessment ||
+            t("ai.unavailable")
+          );
         }
         if (/^\d+$/.test(String(subId)) && data.owen_rag && typeof data.owen_rag === "object") {
           state.aiReport = {
@@ -814,6 +855,10 @@ int main() {
             current_label: data.current_label,
             label_source: data.label_source,
           };
+          if (state.lastSubmissionAnalysis?.submission && String(state.lastSubmissionAnalysis.submission.id) === String(subId)) {
+            state.lastSubmissionAnalysis.submission.current_label = data.current_label || state.lastSubmissionAnalysis.submission.current_label;
+            state.lastSubmissionAnalysis.submission.label_source = data.label_source || state.lastSubmissionAnalysis.submission.label_source;
+          }
         } else if (/^\d+$/.test(String(subId)) && Array.isArray(data.error_annotations)) {
           state.aiReport = {
             analysis_status: data.analysis_status,
@@ -826,12 +871,27 @@ int main() {
         }
         state.aiCache[cacheKey] = state.aiReport;
       } catch (err) {
-        state.aiError = err.message;
+        if (reqSeq !== state.aiRequestSeq || state.currentProblemId !== targetProblemId) {
+          return;
+        }
+        if (err && err.name === "AbortError") {
+          state.aiError = controller.signal.reason === "timeout"
+            ? "AI analysis timed out"
+            : t("ai.unavailable");
+        } else {
+          state.aiError = (err && err.message) ? err.message : t("ai.unavailable");
+        }
         state.aiErrorKey = "";
       } finally {
-        state.aiLoading = false;
-        if (aiBtn) aiBtn.disabled = false;
-        renderAITab();
+        clearTimeout(timeoutId);
+        if (state.aiAbortController === controller) {
+          state.aiAbortController = null;
+        }
+        if (reqSeq === state.aiRequestSeq) {
+          state.aiLoading = false;
+          if (aiBtn) aiBtn.disabled = false;
+          renderAITab();
+        }
       }
     }
 
@@ -1795,6 +1855,7 @@ int main() {
                 : report.overall_assessment || t("ai.reviewNoIssuesNotice")
             )}</div>
             ${primaryLabelHtml}
+            ${report.rag_warning ? `<div class="ai-review-meta" style="margin-top:6px; color:var(--yellow, #d29922);">${escapeHtml(report.rag_warning)}</div>` : ""}
             ${groupTags || verifiedCount ? `
               <div class="ai-review-tags">
                 ${groupTags}
@@ -2116,9 +2177,11 @@ int main() {
       detailEl.classList.remove("active");
 
       if (hash === "#account") {
+        cancelPendingAiRequest();
         accountEl.classList.add("active");
         loadAccountPage();
       } else if (hash.startsWith("#submission/")) {
+        cancelPendingAiRequest();
         const id = hash.slice("#submission/".length);
         detailEl.classList.add("active");
         loadSubmissionDetail(id);

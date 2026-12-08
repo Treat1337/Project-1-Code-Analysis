@@ -8,6 +8,7 @@ import csv
 import hashlib
 import json
 import logging
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -31,6 +32,7 @@ from app.services.primary_labels import PRIMARY_LABELS
 from app.services.taxonomy import get_taxonomy_summary_for_prompt, get_valid_label_ids
 
 logger = logging.getLogger(__name__)
+_OLLAMA_SEMAPHORE = threading.Semaphore(2)
 
 
 class OwenAPIError(RuntimeError):
@@ -139,6 +141,8 @@ def build_owen_annotation_prompt(
         "Analyze the submission below and return ONLY valid JSON matching the required schema.\n"
         f"Output language: {target_lang}.\n"
         f"Write `explanation` and `suggested_fix` in {target_lang}. Keep all `label_id` values, technical identifiers, variable/function names, and C++ code snippets unchanged.\n\n"
+        "JSON RULES: Keep string values concise and on one line. Escape any quotation mark or backslash inside strings. "
+        "Never put raw line breaks inside a JSON string; do not add markdown fences or comments.\n"
         "MANDATORY RULES:\n"
         "1. Only assign a label when there is concrete evidence in the source code or compiler diagnostics.\n"
         "2. Do NOT infer errors solely from variable names.\n"
@@ -209,21 +213,222 @@ def build_owen_annotation_prompt(
 
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
     text = raw_text.strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        if lines and lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip().startswith("```"):
-            lines = lines[:-1]
-        text = "\n".join(lines).strip()
     start = text.find("{")
     end = text.rfind("}")
     if start == -1 or end == -1 or end <= start:
-        raise OwenAPIError(f"Owen response did not contain a JSON object: {text[:200]}")
+        raise OwenAPIError("Owen response did not contain a complete JSON object")
+    text = text[start : end + 1]
     try:
-        return json.loads(text[start : end + 1])
-    except json.JSONDecodeError as exc:
-        raise OwenAPIError(f"Invalid JSON from Owen: {exc}") from exc
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        try:
+            parsed = json.loads(_repair_json_syntax(text))
+        except json.JSONDecodeError as exc:
+            raise OwenAPIError("Owen returned malformed JSON") from exc
+    if not isinstance(parsed, dict):
+        raise OwenAPIError("Owen response JSON must be an object")
+    return parsed
+
+
+def _is_json_value_start(text: str, position: int) -> bool:
+    if position >= len(text):
+        return False
+    char = text[position]
+    if char in '"{[]}-0123456789':
+        return True
+    return any(
+        text.startswith(token, position)
+        and (position + len(token) == len(text) or text[position + len(token)] in " \t\r\n,}]")
+        for token in ("true", "false", "null")
+    )
+
+
+def _repair_json_syntax(text: str) -> str:
+    """Repair common formatting mistakes without changing valid JSON string content."""
+    normalized: list[str] = []
+    in_string = False
+    escaped = False
+    index = 0
+
+    while index < len(text):
+        char = text[index]
+        if not in_string:
+            if char == '"':
+                in_string = True
+            normalized.append(char)
+            index += 1
+            continue
+
+        if char in "\r\n\t":
+            if char == "\r" and index + 1 < len(text) and text[index + 1] == "\n":
+                index += 1
+            normalized.append("\\n" if char != "\t" else "\\t")
+            index += 1
+            escaped = False
+            continue
+
+        if escaped:
+            normalized.append(char)
+            escaped = False
+            index += 1
+            continue
+
+        if char == "\\":
+            if index + 1 < len(text) and text[index + 1] in '"\\/bfnrtu':
+                normalized.append(char)
+                escaped = True
+            else:
+                normalized.append("\\\\")
+            index += 1
+            continue
+
+        if char == '"':
+            lookahead = index + 1
+            while lookahead < len(text) and text[lookahead].isspace():
+                lookahead += 1
+            next_char = text[lookahead] if lookahead < len(text) else ""
+            closes_string = not next_char or next_char in "}]"
+            if next_char == ":":
+                closes_string = True
+            if next_char == ",":
+                value_start = lookahead + 1
+                while value_start < len(text) and text[value_start].isspace():
+                    value_start += 1
+                closes_string = _is_json_value_start(text, value_start)
+            elif next_char == '"':
+                key_end = lookahead + 1
+                while key_end < len(text) and text[key_end] != '"':
+                    if text[key_end] == "\\":
+                        key_end += 1
+                    key_end += 1
+                key_end += 1
+                while key_end < len(text) and text[key_end].isspace():
+                    key_end += 1
+                closes_string = key_end < len(text) and text[key_end] == ":"
+
+            if closes_string:
+                in_string = False
+            else:
+                normalized.append("\\")
+            normalized.append(char)
+            index += 1
+            continue
+
+        normalized.append(char)
+        index += 1
+
+    text = "".join(normalized)
+
+    # Insert commas omitted between object properties on separate lines.
+    repaired: list[str] = []
+    stack: list[str] = []
+    in_string = False
+    escaped = False
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if in_string:
+            repaired.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+        elif char in "{[":
+            stack.append(char)
+        elif char in "}]":
+            if stack:
+                stack.pop()
+        elif char in "\r\n" and stack and stack[-1] == "{":
+            previous = next(
+                (item for item in reversed(repaired) if not item.isspace()),
+                "",
+            )
+            key_start = index + 1
+            while key_start < len(text) and text[key_start].isspace():
+                key_start += 1
+            if (
+                previous not in {"", "{", ",", ":"}
+                and key_start < len(text)
+                and text[key_start] == '"'
+            ):
+                key_end = key_start + 1
+                while key_end < len(text) and text[key_end] != '"':
+                    if text[key_end] == "\\":
+                        key_end += 1
+                    key_end += 1
+                key_end += 1
+                while key_end < len(text) and text[key_end].isspace():
+                    key_end += 1
+                if key_end < len(text) and text[key_end] == ":":
+                    repaired.append(",")
+        repaired.append(char)
+        index += 1
+
+    text = "".join(repaired)
+
+    # Drop trailing commas before an object or array close, outside strings.
+    repaired = []
+    in_string = False
+    escaped = False
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if in_string:
+            repaired.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+        if char == ",":
+            lookahead = index + 1
+            while lookahead < len(text) and text[lookahead].isspace():
+                lookahead += 1
+            if lookahead < len(text) and text[lookahead] in "}]":
+                index += 1
+                continue
+        repaired.append(char)
+        index += 1
+    return "".join(repaired)
+
+
+def call_owen_for_json(
+    prompt: str,
+    *,
+    caller: Any = None,
+) -> tuple[dict[str, Any], str, str]:
+    """Call Owen and make one syntax-repair attempt if its response is invalid JSON."""
+    llm_caller = caller or call_owen_llm
+    raw_text, model_name = llm_caller(prompt)
+    try:
+        return _extract_json_object(raw_text), model_name, raw_text
+    except OwenAPIError:
+        repair_prompt = (
+            f"{prompt}\n\n"
+            "JSON SYNTAX CORRECTION REQUIRED:\n"
+            "Your previous response was not valid JSON. Return the same analysis as one valid JSON object, "
+            "with no markdown fences, no raw line breaks inside strings, and all quotation marks escaped. "
+            "Keep string values concise and do not add comments.\n"
+            "Previous response to repair:\n"
+            f"{raw_text[:12000]}"
+        )
+        raw_text, model_name = llm_caller(repair_prompt)
+        try:
+            return _extract_json_object(raw_text), model_name, raw_text
+        except OwenAPIError as exc:
+            logger.warning("event=owen_json_repair_failed model=%s", model_name)
+            raise OwenAPIError("Owen returned invalid JSON after one repair attempt") from exc
 
 
 def call_owen_llm(
@@ -231,13 +436,14 @@ def call_owen_llm(
     *,
     model: str | None = None,
     timeout: int = 90,
-    max_retries: int = 3,
+    max_retries: int = 2,
 ) -> tuple[str, str]:
-    """Call Owen (local Ollama or OpenAI-compatible API) with retry and backoff."""
+    """Call Owen (local Ollama or OpenAI-compatible API) with bounded retry and concurrency limit."""
     last_err: Exception | None = None
     target_model = model or QWEN_MODEL
 
     for attempt in range(1, max_retries + 1):
+        started = time.monotonic()
         try:
             if QWEN_ENABLED:
                 payload = json.dumps({
@@ -246,7 +452,7 @@ def call_owen_llm(
                     "stream": False,
                     "think": False,
                     "format": "json",
-                    "options": {"temperature": 0.1},
+                    "options": {"temperature": 0.1, "num_predict": 4096},
                 }).encode("utf-8")
                 req = urllib.request.Request(
                     f"{QWEN_BASE_URL}/api/generate",
@@ -254,11 +460,17 @@ def call_owen_llm(
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                with _OLLAMA_SEMAPHORE:
+                    with urllib.request.urlopen(req, timeout=timeout) as resp:
+                        http_status = getattr(resp, "status", 200)
+                        data = json.loads(resp.read().decode("utf-8", errors="replace"))
                 text = str(data.get("response", "")).strip()
                 if not text:
                     raise OwenAPIError("Owen returned empty response")
+                logger.info(
+                    "event=ollama_call_ok model=%s attempt=%d http_status=%s duration_ms=%d",
+                    target_model, attempt, http_status, round((time.monotonic() - started) * 1000),
+                )
                 return text, target_model
 
             if AI_API_KEY:
@@ -277,16 +489,33 @@ def call_owen_llm(
                     method="POST",
                 )
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    http_status = getattr(resp, "status", 200)
                     data = json.loads(resp.read().decode("utf-8", errors="replace"))
                 text = data["choices"][0]["message"]["content"]
+                logger.info(
+                    "event=openai_call_ok model=%s attempt=%d http_status=%s duration_ms=%d",
+                    AI_MODEL, attempt, http_status, round((time.monotonic() - started) * 1000),
+                )
                 return str(text).strip(), AI_MODEL
 
             raise OwenAPIError("No Owen LLM provider is enabled")
+        except urllib.error.HTTPError as exc:
+            duration_ms = round((time.monotonic() - started) * 1000)
+            logger.warning(
+                "event=owen_http_error model=%s attempt=%d/%d http_status=%d duration_ms=%d err=%s",
+                target_model, attempt, max_retries, exc.code, duration_ms, exc.reason,
+            )
+            if 400 <= exc.code < 500 and exc.code != 429:
+                raise OwenAPIError(f"Owen HTTP {exc.code}: {exc.reason}") from exc
+            last_err = exc
         except (urllib.error.URLError, TimeoutError, OwenAPIError, KeyError, json.JSONDecodeError) as exc:
             last_err = exc
-            logger.warning("Owen API attempt %d/%d failed: %s", attempt, max_retries, exc)
-            if attempt < max_retries:
-                time.sleep(min(2.0 ** (attempt - 1), 8.0))
+            logger.warning(
+                "event=owen_call_retry model=%s attempt=%d/%d duration_ms=%d err=%s",
+                target_model, attempt, max_retries, round((time.monotonic() - started) * 1000), exc,
+            )
+        if attempt < max_retries:
+            time.sleep(min(2.0 ** (attempt - 1), 4.0))
 
     raise OwenAPIError(f"Owen failed after {max_retries} attempts: {last_err}")
 
@@ -315,6 +544,48 @@ def validate_owen_output(
     parsed["submission_id"] = submission_id
     if problem_id and not parsed.get("problem_id"):
         parsed["problem_id"] = problem_id
+    if parsed.get("problem_id") is None:
+        parsed["problem_id"] = ""
+    if parsed.get("primary_label_evidence") is None:
+        parsed["primary_label_evidence"] = ""
+    if parsed.get("classification_status") not in {"classified", "uncertain", "unknown", "no_error"}:
+        parsed["classification_status"] = "uncertain"
+
+    raw_labels_list = parsed.get("labels")
+    if not isinstance(raw_labels_list, list):
+        raw_labels_list = []
+    sanitized_labels: list[dict[str, Any]] = []
+    for raw_item in raw_labels_list:
+        if not isinstance(raw_item, dict):
+            continue
+        item_copy = dict(raw_item)
+        lbl = str(item_copy.get("label_id") or "").strip()
+        if not lbl:
+            continue
+        item_copy["label_id"] = lbl
+        try:
+            conf = float(item_copy.get("confidence", 0.5))
+        except (TypeError, ValueError):
+            conf = 0.5
+        item_copy["confidence"] = max(0.0, min(1.0, conf))
+        sev = str(item_copy.get("severity") or "medium").strip().lower()
+        item_copy["severity"] = sev if sev in {"low", "medium", "high", "critical"} else "medium"
+        ev = str(item_copy.get("evidence") or "").strip()
+        item_copy["evidence"] = ev if len(ev) >= 3 else (ev or "See diagnostic").ljust(3)
+        exp = str(item_copy.get("explanation") or "").strip()
+        item_copy["explanation"] = exp if len(exp) >= 3 else (exp or "No explanation provided").ljust(3)
+        lines_raw = item_copy.get("suspected_lines")
+        clean_lines: list[int] = []
+        if isinstance(lines_raw, list):
+            for ln in lines_raw:
+                try:
+                    clean_lines.append(int(ln))
+                except (TypeError, ValueError):
+                    continue
+        item_copy["suspected_lines"] = clean_lines
+        item_copy["suggested_fix"] = str(item_copy.get("suggested_fix") or "")
+        sanitized_labels.append(item_copy)
+    parsed["labels"] = sanitized_labels
 
     try:
         output = OwenAnnotationOutput.model_validate(parsed)
@@ -487,10 +758,9 @@ def annotate_submission(
         db_path=db_path,
         output_language=output_language,
     )
-    caller = llm_caller or call_owen_llm
-    raw_text, model_name = caller(prompt)
+    parsed, model_name, raw_text = call_owen_for_json(prompt, caller=llm_caller)
     validated, warnings = validate_owen_output(
-        raw_text,
+        parsed,
         submission_id=submission_id,
         problem_id=problem_id,
         source_code=source_code,

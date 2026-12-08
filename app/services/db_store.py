@@ -9,12 +9,16 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
 from app import config as app_config
+
+_SCHEMA_LOCK = threading.Lock()
+_ENSURED_SCHEMA_PATHS: set[str] = set()
 
 
 _SCHEMA_SQL = """
@@ -120,9 +124,12 @@ CREATE INDEX IF NOT EXISTS idx_rag_chunks_doc ON rag_chunks(document_id);
 def get_connection(db_path: Path | None = None) -> sqlite3.Connection:
     path = db_path or app_config.APP_DB_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), check_same_thread=False)
+    conn = sqlite3.connect(str(path), timeout=15.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA busy_timeout = 5000;")
+    conn.execute("PRAGMA journal_mode = WAL;")
+    conn.execute("PRAGMA synchronous = NORMAL;")
     return conn
 
 
@@ -141,19 +148,24 @@ def db_session(db_path: Path | None = None) -> Iterator[sqlite3.Connection]:
 
 def ensure_schema(db_path: Path | None = None) -> None:
     """Create Owen/RAG tables idempotently and ensure users.role exists if users table exists."""
-    with db_session(db_path) as conn:
-        conn.executescript(_SCHEMA_SQL)
-        # Ensure users.role column exists if the Go users table is already initialized
-        has_users = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='users'"
-        ).fetchone()
-        if has_users:
-            cols = {
-                row["name"]
-                for row in conn.execute("PRAGMA table_info(users)").fetchall()
-            }
-            if "role" not in cols:
-                conn.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'")
+    resolved = str((db_path or app_config.APP_DB_PATH).resolve())
+    with _SCHEMA_LOCK:
+        if resolved in _ENSURED_SCHEMA_PATHS:
+            return
+        with db_session(db_path) as conn:
+            conn.executescript(_SCHEMA_SQL)
+            # Ensure users.role column exists if the Go users table is already initialized
+            has_users = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='users'"
+            ).fetchone()
+            if has_users:
+                cols = {
+                    row["name"]
+                    for row in conn.execute("PRAGMA table_info(users)").fetchall()
+                }
+                if "role" not in cols:
+                    conn.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'")
+        _ENSURED_SCHEMA_PATHS.add(resolved)
 
 
 def resolve_user_from_session_token(

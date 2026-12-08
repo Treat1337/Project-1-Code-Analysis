@@ -114,7 +114,7 @@ func (r *ErrorAnnotationRepository) ApplyOwenResult(
 	if fallbackLabel != "" && !models.IsPrimaryLabel(fallbackLabel) {
 		return fmt.Errorf("invalid fallback primary label %q", fallbackLabel)
 	}
-	if fallbackSource != "" && fallbackSource != "models" {
+	if fallbackSource != "" && fallbackSource != "models" && fallbackSource != "owen" {
 		return fmt.Errorf("invalid fallback label source %q", fallbackSource)
 	}
 
@@ -143,7 +143,7 @@ func (r *ErrorAnnotationRepository) ApplyOwenResult(
 
 		if _, err := tx.ExecContext(ctx, `
 		UPDATE submissions
-		SET owen_result_json = ?,
+		SET owen_result_json = CASE WHEN ? <> '' THEN ? ELSE owen_result_json END,
 		    current_label = CASE
 		        WHEN ? <> '' THEN ?
 		        WHEN label_source <> 'owen' AND ? <> '' THEN ?
@@ -161,7 +161,7 @@ func (r *ErrorAnnotationRepository) ApplyOwenResult(
 		    END,
 		    owen_label = CASE WHEN ? <> '' THEN ? ELSE owen_label END
 		WHERE id = ? AND user_id = ?`,
-			reportJSON,
+			reportJSON, reportJSON,
 			primaryLabel, primaryLabel, fallbackLabel, fallbackLabel,
 			primaryLabel, fallbackLabel, fallbackSource,
 			primaryLabel, fallbackLabel,

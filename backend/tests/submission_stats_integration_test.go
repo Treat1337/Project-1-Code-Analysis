@@ -334,22 +334,22 @@ func TestLabeledErrorStatsCountCurrentLabelsPerSubmission(t *testing.T) {
 	if stats.TotalAnnotations != 6 {
 		t.Fatalf("TotalAnnotations = %d, want 6 saved annotation rows", stats.TotalAnnotations)
 	}
-	if stats.Counts["wrong_answer"] != 2 {
-		t.Fatalf("wrong_answer = %d, want two model predictions", stats.Counts["wrong_answer"])
+	if stats.Counts["wrong_answer"] != 1 {
+		t.Fatalf("wrong_answer = %d, want 1 (single current_label per submission)", stats.Counts["wrong_answer"])
 	}
-	if stats.Counts["runtime_error"] != 2 || stats.Counts["compile_error"] != 2 ||
+	if stats.Counts["runtime_error"] != 1 || stats.Counts["compile_error"] != 2 ||
 		stats.Counts["presentation_error"] != 0 {
 		t.Fatalf("unexpected counts: %+v", stats.Counts)
 	}
 	if stats.Counts["accepted"] != 0 {
 		t.Fatalf("unexpected accepted current label count: %d", stats.Counts["accepted"])
 	}
-	if stats.TotalLabeledSubmissions != 4 || stats.DistributionTotal != 7 {
-		t.Fatalf("labeled/distribution totals = %d/%d, want 4/7", stats.TotalLabeledSubmissions, stats.DistributionTotal)
+	if stats.TotalLabeledSubmissions != 4 || stats.DistributionTotal != 5 {
+		t.Fatalf("labeled/distribution totals = %d/%d, want 4/5", stats.TotalLabeledSubmissions, stats.DistributionTotal)
 	}
-	if math.Abs(stats.Percentages["wrong_answer"]-200.0/7) > 0.0001 ||
-		math.Abs(stats.Percentages["runtime_error"]-200.0/7) > 0.0001 {
-		t.Fatalf("wrong/runtime percentages = %v/%v, want two sevenths each",
+	if math.Abs(stats.Percentages["wrong_answer"]-100.0/5) > 0.0001 ||
+		math.Abs(stats.Percentages["runtime_error"]-100.0/5) > 0.0001 {
+		t.Fatalf("wrong/runtime percentages = %v/%v, want 20%% each",
 			stats.Percentages["wrong_answer"], stats.Percentages["runtime_error"])
 	}
 	if stats.CompilationErrors != 2 {
@@ -363,11 +363,11 @@ func TestLabeledErrorStatsCountCurrentLabelsPerSubmission(t *testing.T) {
 			t.Fatalf("%s percentage is negative: %v", labelID, stats.Percentages[labelID])
 		}
 	}
-	if math.Abs(stats.Percentages["compile_error"]-200.0/7) > 0.0001 {
-		t.Fatalf("compile_error percentage = %v, want two sevenths", stats.Percentages["compile_error"])
+	if math.Abs(stats.Percentages["compile_error"]-200.0/5) > 0.0001 {
+		t.Fatalf("compile_error percentage = %v, want 40%%", stats.Percentages["compile_error"])
 	}
-	if math.Abs(stats.Percentages["unknown_other"]-100.0/7) > 0.0001 {
-		t.Fatalf("unknown_other percentage = %v, want one seventh", stats.Percentages["unknown_other"])
+	if math.Abs(stats.Percentages["unknown_other"]-100.0/5) > 0.0001 {
+		t.Fatalf("unknown_other percentage = %v, want 20%%", stats.Percentages["unknown_other"])
 	}
 	percentageTotal := 0.0
 	for _, percentage := range stats.Percentages {
@@ -436,7 +436,7 @@ func TestLabeledErrorStatsCountCurrentLabelsPerSubmission(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LabeledErrorStatsByUser() with partial model results: %v", err)
 	}
-	if partialStats.Counts["runtime_error"] != 2 ||
+	if partialStats.Counts["runtime_error"] != 1 ||
 		partialStats.Counts["wrong_answer"] != 0 ||
 		partialStats.Counts["accepted"] != 0 {
 		t.Fatalf("partial/unavailable/accepted predictions were counted incorrectly: %+v", partialStats.Counts)

@@ -73,7 +73,7 @@ func Load(envFile string) Config {
 		CompilerTimeout:         time.Duration(getEnvInt("COMPILER_TIMEOUT_SECONDS", 45)) * time.Second,
 		AIServiceURL:            strings.TrimRight(getEnv("AI_SERVICE_URL", "http://127.0.0.1:8001"), "/"),
 		AIPredictPath:           getEnv("AI_PREDICT_PATH", "/api/models/predict"),
-		AITimeout:               time.Duration(getEnvInt("AI_TIMEOUT_SECONDS", 60)) * time.Second,
+		AITimeout:               time.Duration(getEnvInt("AI_TIMEOUT_SECONDS", 180)) * time.Second,
 		MaxCodeBytes:            getEnvInt("MAX_CODE_BYTES", 65536),
 		PipelineVersion:         getEnv("PIPELINE_VERSION", "v1"),
 	}

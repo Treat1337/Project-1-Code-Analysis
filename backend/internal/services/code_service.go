@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"code-analysis-backend/internal/models"
@@ -86,6 +88,8 @@ type CodeService struct {
 	errorAnnotations *repositories.ErrorAnnotationRepository
 	maxCodeBytes     int
 	pipelineVersion  string
+	analyzeMu        sync.Mutex
+	analyzeLocks     map[int64]*sync.Mutex
 }
 
 func NewCodeService(
@@ -101,7 +105,23 @@ func NewCodeService(
 		submissions:     submissions,
 		maxCodeBytes:    maxCodeBytes,
 		pipelineVersion: pipelineVersion,
+		analyzeLocks:    make(map[int64]*sync.Mutex),
 	}
+}
+
+func (s *CodeService) lockSubmissionAnalysis(submissionID int64) func() {
+	s.analyzeMu.Lock()
+	if s.analyzeLocks == nil {
+		s.analyzeLocks = make(map[int64]*sync.Mutex)
+	}
+	mu, ok := s.analyzeLocks[submissionID]
+	if !ok {
+		mu = &sync.Mutex{}
+		s.analyzeLocks[submissionID] = mu
+	}
+	s.analyzeMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
 }
 
 func (s *CodeService) SetErrorAnnotationRepository(repo *repositories.ErrorAnnotationRepository) {
@@ -355,8 +375,25 @@ func (s *CodeService) Submit(ctx context.Context, userID int64, input CodeSubmit
 		modelLabelSource,
 	)
 	if updateErr != nil {
+		log.Printf(
+			"event=labeling_save_error submission_id=%d current_label=%q label_source=%q status=%q err=%q",
+			sub.ID, currentLabel, modelLabelSource, analysis.ModelLabelStatus, updateErr.Error(),
+		)
 		return SubmitResponse{}, fmt.Errorf("update submission result: %w", updateErr)
 	}
+
+	log.Printf(
+		"event=labeling_completed submission_id=%d astnn=%q codebert=%q codeclassifier=%q current_label=%q label_source=%q model_label_status=%q reason=%q ai_service_status=%q",
+		updatedSub.ID,
+		formatModelPredictionLog(modelPredictions["astnn"]),
+		formatModelPredictionLog(modelPredictions["codebert"]),
+		formatModelPredictionLog(modelPredictions["codeclassifier"]),
+		updatedSub.CurrentLabel,
+		updatedSub.LabelSource,
+		analysis.ModelLabelStatus,
+		analysis.ModelLabelReason,
+		svcStatus.AI,
+	)
 
 	return SubmitResponse{
 		Submission: updatedSub,
@@ -406,6 +443,13 @@ func (s *CodeService) AnalyzeSubmission(ctx context.Context, submissionID, userI
 	if s.errorAnnotations == nil {
 		return SubmissionAIAnalysis{}, fmt.Errorf("error annotation repository unavailable")
 	}
+
+	unlock := s.lockSubmissionAnalysis(submissionID)
+	defer unlock()
+
+	started := time.Now()
+	requestID := fmt.Sprintf("owen-%d-%d", submissionID, started.UnixNano())
+
 	sub, err := s.submissions.GetByIDForUser(ctx, submissionID, userID)
 	if err != nil {
 		return SubmissionAIAnalysis{}, err
@@ -434,6 +478,11 @@ func (s *CodeService) AnalyzeSubmission(ctx context.Context, submissionID, userI
 			return SubmissionAIAnalysis{}, fmt.Errorf("decode saved model predictions: %w", err)
 		}
 	}
+
+	log.Printf(
+		"event=owen_analysis_start request_id=%s submission_id=%d current_label=%q label_source=%q verdict=%q",
+		requestID, sub.ID, sub.CurrentLabel, sub.LabelSource, verdict,
+	)
 
 	var result AIPredictResult
 	var analysisErr error
@@ -495,8 +544,10 @@ func (s *CodeService) AnalyzeSubmission(ctx context.Context, submissionID, userI
 		}
 	}
 
+	owenStatusRaw := strings.ToLower(strings.TrimSpace(fmt.Sprint(result.OwenRAG["analysis_status"])))
+	owenFailed := analysisErr != nil || owenStatusRaw == "error"
 	owenAnalysisStatus := "unknown"
-	if strings.EqualFold(fmt.Sprint(result.OwenRAG["analysis_status"]), "error") {
+	if owenFailed {
 		owenAnalysisStatus = "unknown"
 	} else if classificationStatus, _ := result.OwenRAG["classification_status"].(string); classificationStatus == "classified" && owenLabel != "" {
 		owenAnalysisStatus = "completed"
@@ -509,14 +560,24 @@ func (s *CodeService) AnalyzeSubmission(ctx context.Context, submissionID, userI
 	if pipelineVersion == "" {
 		pipelineVersion = s.pipelineVersion
 	}
-	reportJSON, err := json.Marshal(result.OwenRAG)
-	if err != nil {
-		return SubmissionAIAnalysis{}, fmt.Errorf("marshal Owen report: %w", err)
+
+	reportJSONStr := ""
+	if !(owenFailed && sub.OwenLabel != "") {
+		reportJSON, err := json.Marshal(result.OwenRAG)
+		if err != nil {
+			return SubmissionAIAnalysis{}, fmt.Errorf("marshal Owen report: %w", err)
+		}
+		reportJSONStr = string(reportJSON)
 	}
+
 	if err := s.errorAnnotations.ApplyOwenResult(
 		ctx, sub.ID, userID, owenAnalysisStatus, modelName, pipelineVersion,
-		owenLabel, fallbackLabel, fallbackSource, string(reportJSON), rawAnnotations,
+		owenLabel, fallbackLabel, fallbackSource, reportJSONStr, rawAnnotations,
 	); err != nil {
+		log.Printf(
+			"event=owen_analysis_end request_id=%s submission_id=%d duration_ms=%d ai_status=%q db_status=error err=%q",
+			requestID, sub.ID, time.Since(started).Milliseconds(), owenStatusRaw, err.Error(),
+		)
 		return SubmissionAIAnalysis{}, err
 	}
 	savedAnnotations, err := s.errorAnnotations.ListForSubmission(ctx, sub.ID, userID)
@@ -527,6 +588,20 @@ func (s *CodeService) AnalyzeSubmission(ctx context.Context, submissionID, userI
 	if err != nil {
 		return SubmissionAIAnalysis{}, err
 	}
+
+	ragStatus, _ := result.OwenRAG["rag_status"].(string)
+	ollamaStatus, _ := result.OwenRAG["ollama_status"].(string)
+	errMsg := ""
+	if analysisErr != nil {
+		errMsg = analysisErr.Error()
+	} else if e, ok := result.OwenRAG["error"].(string); ok {
+		errMsg = e
+	}
+	log.Printf(
+		"event=owen_analysis_end request_id=%s submission_id=%d duration_ms=%d ai_status=%q rag_status=%q ollama_status=%q owen_label=%q current_label=%q label_source=%q db_status=ok err=%q",
+		requestID, sub.ID, time.Since(started).Milliseconds(), owenStatusRaw, ragStatus, ollamaStatus, owenLabel, updated.CurrentLabel, updated.LabelSource, errMsg,
+	)
+
 	return SubmissionAIAnalysis{
 		Annotations:    savedAnnotations,
 		OwenReport:     result.OwenRAG,
@@ -567,6 +642,10 @@ func fallbackSubmissionLabel(
 	verdict string,
 	predictions map[string]ModelPrediction,
 ) (string, string) {
+	// Never overwrite an existing valid current_label when Owen fails or is uncertain.
+	if existing := normalizePrimaryLabel(sub.CurrentLabel); models.IsPrimaryLabel(existing) {
+		return existing, sub.LabelSource
+	}
 	official := normalizePrimaryLabel(verdict)
 	if official == "" {
 		official = normalizePrimaryLabel(sub.Status)
@@ -600,6 +679,16 @@ func fallbackSubmissionLabel(
 		return label, "models"
 	}
 	return "", ""
+}
+
+func formatModelPredictionLog(p ModelPrediction) string {
+	if !p.Available {
+		if p.Reason != "" {
+			return "unavailable:" + p.Reason
+		}
+		return "unavailable"
+	}
+	return fmt.Sprintf("%s(%.3f)", p.Label, p.Confidence)
 }
 
 func pointerValue(value *string) string {

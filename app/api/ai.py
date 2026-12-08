@@ -307,27 +307,37 @@ def api_owen_rag_analysis(request: OwenAnalysisRequest) -> dict[str, Any]:
     out_lang = (getattr(request, "output_language", "vi") or "vi").strip().lower()
 
     if mode == "potential_issues":
-        return analyze_accepted_potential_issues(
+        report = analyze_accepted_potential_issues(
             code=request.code,
             problem_id=request.problem_id or "",
             problem_description=desc,
             output_language=out_lang,
         )
-    if mode == "optimize":
-        return analyze_accepted_optimization(
+    elif mode == "optimize":
+        report = analyze_accepted_optimization(
             code=request.code,
             problem_id=request.problem_id or "",
             problem_description=desc,
             output_language=out_lang,
         )
-    return run_owen_rag_analysis(
-        code=request.code,
-        problem_id=request.problem_id or "",
-        original_verdict=request.verdict,
-        compiler_diagnostics=request.compiler_stderr or request.compiler_message,
-        problem_description=desc,
-        output_language=out_lang,
+    else:
+        report = run_owen_rag_analysis(
+            code=request.code,
+            problem_id=request.problem_id or "",
+            original_verdict=request.verdict,
+            compiler_diagnostics=request.compiler_stderr or request.compiler_message,
+            problem_description=desc,
+            output_language=out_lang,
+        )
+    logger.info(
+        "event=api_owen_rag_analysis problem_id=%s mode=%s analysis_status=%s rag_status=%s duration_ms=%s",
+        request.problem_id or "",
+        mode,
+        report.get("analysis_status", ""),
+        report.get("rag_status", ""),
+        report.get("analysis_time_ms", 0),
     )
+    return report
 
 
 @router.post("/api/models/predict")
@@ -351,6 +361,12 @@ def predict_models(request: ClassifyRequest) -> dict[str, Any]:
             "analysis_time_ms": round((time.monotonic() - started) * 1000),
         }
         response.update(predictions)
+        logger.info(
+            "event=models_predict submission_id=%s models=%s duration_ms=%d",
+            request.submission_id or "",
+            {k: (v.get("label") if v.get("available") else f"unavailable:{v.get('reason','')}") for k, v in predictions.items()},
+            response["analysis_time_ms"],
+        )
         return response
 
     from app.services.owen_rag_pipeline import run_owen_rag_analysis

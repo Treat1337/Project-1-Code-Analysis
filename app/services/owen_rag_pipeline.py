@@ -12,18 +12,20 @@ Flow:
 """
 from __future__ import annotations
 
+import logging
 import re
 import time
 from pathlib import Path
 from typing import Any
 
+logger = logging.getLogger(__name__)
+
 from app.config import TAXONOMY_VERSION
 from app.services.label_rag import retrieve_for_labels, seed_default_rag_docs
 from app.services.owen_annotator import (
     OwenAPIError,
-    _extract_json_object,
     annotate_submission,
-    call_owen_llm,
+    call_owen_for_json,
     check_owen_quota,
 )
 from app.services.taxonomy import get_label, seed_default_taxonomy
@@ -400,8 +402,15 @@ def run_owen_rag_analysis(
     Execute the full Owen + Label-based RAG pipeline and return a structured report.
     """
     started = time.monotonic()
-    seed_default_taxonomy(db_path=db_path)
-    seed_default_rag_docs(db_path=db_path)
+    rag_status = "ok"
+    rag_warning = ""
+    try:
+        seed_default_taxonomy(db_path=db_path)
+        seed_default_rag_docs(db_path=db_path)
+    except Exception as exc:
+        logger.warning("event=owen_rag_seed_warning submission_id=%s err=%s", submission_id, exc)
+        rag_status = "unavailable"
+        rag_warning = f"RAG initialization warning: {exc}"
 
     # 1. Code Preprocessing
     prep = preprocess_code(code)
@@ -453,10 +462,18 @@ def run_owen_rag_analysis(
         )
     except OwenAPIError as exc:
         quota = check_owen_quota()
+        duration_ms = round((time.monotonic() - started) * 1000)
+        logger.warning(
+            "event=owen_rag_failed submission_id=%s duration_ms=%d ollama_status=unavailable rag_status=%s err=%s",
+            submission_id, duration_ms, rag_status, exc,
+        )
         return {
             "pipeline_version": "owen-rag-v1",
             "taxonomy_version": TAXONOMY_VERSION,
             "analysis_status": "error",
+            "ollama_status": "unavailable",
+            "rag_status": rag_status,
+            "rag_warning": rag_warning,
             "is_verified_ground_truth": False,
             "prediction_source": "owen_unavailable",
             "overall_assessment": f"Không thể hoàn tất phân tích Owen: {exc}",
@@ -471,7 +488,7 @@ def run_owen_rag_analysis(
                 "insufficient_evidence": [str(exc)],
             },
             "rag_references": {},
-            "analysis_time_ms": round((time.monotonic() - started) * 1000),
+            "analysis_time_ms": duration_ms,
         }
 
     # 3. Label Selection & Enrichment
@@ -489,7 +506,11 @@ def run_owen_rag_analysis(
 
     for item in raw_labels:
         lbl_id = item["label_id"]
-        spec = get_label(lbl_id, db_path=db_path)
+        spec = None
+        try:
+            spec = get_label(lbl_id, db_path=db_path)
+        except Exception as exc:
+            logger.warning("event=owen_get_label_warning submission_id=%s label_id=%s err=%s", submission_id, lbl_id, exc)
         group_name = spec["group_name"] if spec else "Unknown"
         if group_name not in detected_groups:
             detected_groups.append(group_name)
@@ -519,18 +540,33 @@ def run_owen_rag_analysis(
         else:
             insufficient_evidence_items.append(enriched)
 
-    # 4. Label-based RAG Retrieval (strictly isolated per label_id)
+    # 4. Label-based RAG Retrieval (strictly isolated per label_id; non-fatal on failure)
     rag_query = "\n".join(
         [compiler_diagnostics[:400]]
         + [f"{x.get('evidence', '')} {x.get('explanation', '')}" for x in enriched_labels]
     ).strip() or prep["normalized_code"][:500]
 
-    rag_references = retrieve_for_labels(
-        label_ids=selected_label_ids,
-        query=rag_query,
-        top_k_per_label=2,
-        db_path=db_path,
-    )
+    rag_references: dict[str, list[dict[str, Any]]] = {}
+    if selected_label_ids:
+        try:
+            rag_references = retrieve_for_labels(
+                label_ids=selected_label_ids,
+                query=rag_query,
+                top_k_per_label=2,
+                db_path=db_path,
+            )
+            has_any_refs = any(bool(v) for v in rag_references.values())
+            rag_status = "ok" if has_any_refs else "empty"
+        except Exception as exc:
+            logger.warning(
+                "event=owen_rag_retrieval_failed submission_id=%s labels=%s err=%s",
+                submission_id, selected_label_ids, exc,
+            )
+            rag_references = {}
+            rag_status = "unavailable"
+            rag_warning = "Knowledge base retrieval unavailable; analysis proceeded without RAG references."
+    else:
+        rag_status = "empty"
 
     # 5. Evidence-based Response Generation (strictly grounded in retrieved docs & code evidence)
     for lbl in enriched_labels:
@@ -538,9 +574,12 @@ def run_owen_rag_analysis(
         refs = rag_references.get(lbl_id, [])
         lbl["rag_references"] = refs
         if not lbl.get("suggested_fix") and refs:
-            spec = get_label(lbl_id, db_path=db_path)
-            if spec:
-                lbl["suggested_fix"] = spec["fix_guide"]
+            try:
+                spec = get_label(lbl_id, db_path=db_path)
+                if spec:
+                    lbl["suggested_fix"] = spec["fix_guide"]
+            except Exception:
+                pass
 
     compiler_confirmed = any(
         item.get("evidence_source") == "compiler_diagnostic"
@@ -563,12 +602,25 @@ def run_owen_rag_analysis(
         names = ", ".join(f"{x['name_vi']} ({x['label_id']})" for x in enriched_labels)
         overall = f"Owen phát hiện {len(enriched_labels)} nhóm vấn đề: {names}. (Kết quả phân tích tự động, chưa qua quản trị viên xác minh)."
 
+    duration_ms = round((time.monotonic() - started) * 1000)
+    logger.info(
+        "event=owen_rag_completed submission_id=%s duration_ms=%d analysis_status=%s primary_label=%s rag_status=%s ollama_status=ok",
+        submission_id,
+        duration_ms,
+        classification_status,
+        annotation.get("primary_label") or "",
+        rag_status,
+    )
+
     return {
         "pipeline_version": "owen-rag-v1",
         "taxonomy_version": TAXONOMY_VERSION,
         "model_name": annotation.get("model_name", ""),
         "analysis_mode": "error_analysis",
         "analysis_status": classification_status,
+        "ollama_status": "ok",
+        "rag_status": rag_status,
+        "rag_warning": rag_warning,
         "primary_label": annotation.get("primary_label"),
         "primary_label_evidence": annotation.get("primary_label_evidence", ""),
         "insufficient_evidence": annotation.get("insufficient_evidence", True),
@@ -592,7 +644,7 @@ def run_owen_rag_analysis(
             verdict=original_verdict,
             compiler_diagnostics=compiler_diagnostics,
         ),
-        "analysis_time_ms": round((time.monotonic() - started) * 1000),
+        "analysis_time_ms": duration_ms,
     }
 
 
@@ -607,8 +659,15 @@ def analyze_accepted_potential_issues(
 ) -> dict[str, Any]:
     """Analyze edge cases and potential risks for code that passed current test cases."""
     started = time.monotonic()
-    seed_default_taxonomy(db_path=db_path)
-    seed_default_rag_docs(db_path=db_path)
+    rag_status = "ok"
+    rag_warning = ""
+    try:
+        seed_default_taxonomy(db_path=db_path)
+        seed_default_rag_docs(db_path=db_path)
+    except Exception as exc:
+        logger.warning("event=owen_potential_seed_warning problem_id=%s err=%s", problem_id, exc)
+        rag_status = "unavailable"
+        rag_warning = f"RAG initialization warning: {exc}"
 
     prep = preprocess_code(code)
     if prep["is_empty"]:
@@ -622,17 +681,23 @@ def analyze_accepted_potential_issues(
             "analysis_time_ms": 0,
         }
 
-    rag_refs = retrieve_for_labels(
-        label_ids=[
-            "LOGIC_MISSING_EDGE_CASE",
-            "QUALITY_POTENTIAL_ISSUE",
-            "TYPE_MISMATCH_OR_OVERFLOW",
-            "MEMORY_INVALID_ACCESS_OR_BOUNDS",
-        ],
-        query=f"{problem_description[:400]}\n{prep['normalized_code'][:800]}",
-        top_k_per_label=1,
-        db_path=db_path,
-    )
+    rag_refs: dict[str, list[dict[str, Any]]] = {}
+    try:
+        rag_refs = retrieve_for_labels(
+            label_ids=[
+                "LOGIC_MISSING_EDGE_CASE",
+                "QUALITY_POTENTIAL_ISSUE",
+                "TYPE_MISMATCH_OR_OVERFLOW",
+                "MEMORY_INVALID_ACCESS_OR_BOUNDS",
+            ],
+            query=f"{problem_description[:400]}\n{prep['normalized_code'][:800]}",
+            top_k_per_label=1,
+            db_path=db_path,
+        )
+    except Exception as exc:
+        logger.warning("event=owen_potential_rag_failed problem_id=%s err=%s", problem_id, exc)
+        rag_status = "unavailable"
+        rag_warning = "Knowledge base retrieval unavailable; analysis proceeded without RAG references."
 
     target_lang = "English" if (output_language or "").strip().lower() == "en" else "Vietnamese"
     prompt = (
@@ -645,6 +710,8 @@ def analyze_accepted_potential_issues(
         f"Problem Description: {problem_description.strip()[:1200] or '(not provided)'}\n\n"
         f"Source Code:\n```cpp\n{prep['normalized_code'][:5000]}\n```\n\n"
         "Return ONLY raw JSON with this schema:\n"
+        "Keep text fields concise and on one line; escape quotes and backslashes inside strings. "
+        "Never use raw line breaks inside a JSON string or markdown fences.\n"
         "{\n"
         '  "has_potential_issues": true,\n'
         f'  "overall_assessment": "Summary in {target_lang}",\n'
@@ -662,10 +729,8 @@ def analyze_accepted_potential_issues(
         "}\n"
     )
 
-    caller = llm_caller or call_owen_llm
     try:
-        raw_text, model_name = caller(prompt)
-        parsed = _extract_json_object(raw_text)
+        parsed, model_name, _ = call_owen_for_json(prompt, caller=llm_caller)
     except OwenAPIError as exc:
         return {
             "pipeline_version": "owen-rag-v1",
@@ -713,8 +778,15 @@ def analyze_accepted_optimization(
     and Algorithm Optimization. Returns the 8 required output sections.
     """
     started = time.monotonic()
-    seed_default_taxonomy(db_path=db_path)
-    seed_default_rag_docs(db_path=db_path)
+    rag_status = "ok"
+    rag_warning = ""
+    try:
+        seed_default_taxonomy(db_path=db_path)
+        seed_default_rag_docs(db_path=db_path)
+    except Exception as exc:
+        logger.warning("event=owen_optimize_seed_warning problem_id=%s err=%s", problem_id, exc)
+        rag_status = "unavailable"
+        rag_warning = f"RAG initialization warning: {exc}"
 
     prep = preprocess_code(code)
     if prep["is_empty"]:
@@ -727,12 +799,18 @@ def analyze_accepted_optimization(
             "analysis_time_ms": 0,
         }
 
-    rag_refs = retrieve_for_labels(
-        label_ids=["PERF_INEFFICIENT_LOGIC", "DESIGN_STRUCTURE_ISSUE"],
-        query=f"{problem_description[:400]}\n{prep['normalized_code'][:800]}",
-        top_k_per_label=2,
-        db_path=db_path,
-    )
+    rag_refs: dict[str, list[dict[str, Any]]] = {}
+    try:
+        rag_refs = retrieve_for_labels(
+            label_ids=["PERF_INEFFICIENT_LOGIC", "DESIGN_STRUCTURE_ISSUE"],
+            query=f"{problem_description[:400]}\n{prep['normalized_code'][:800]}",
+            top_k_per_label=2,
+            db_path=db_path,
+        )
+    except Exception as exc:
+        logger.warning("event=owen_optimize_rag_failed problem_id=%s err=%s", problem_id, exc)
+        rag_status = "unavailable"
+        rag_warning = "Knowledge base retrieval unavailable; analysis proceeded without RAG references."
 
     target_lang = "English" if (output_language or "").strip().lower() == "en" else "Vietnamese"
     prompt = (
@@ -752,6 +830,8 @@ def analyze_accepted_optimization(
         f"Problem Description: {problem_description.strip()[:1200] or '(not provided)'}\n\n"
         f"Source Code:\n```cpp\n{prep['normalized_code'][:5000]}\n```\n\n"
         f"Return ONLY raw JSON matching this exact schema (use {target_lang} for explanations):\n"
+        "Keep text fields concise and on one line; escape quotes and backslashes inside strings. "
+        "Never use raw line breaks inside a JSON string or markdown fences.\n"
         "{\n"
         '  "already_optimal": false,\n'
         '  "current_assessment": "1. Đánh giá code hiện tại",\n'
@@ -765,10 +845,8 @@ def analyze_accepted_optimization(
         "}\n"
     )
 
-    caller = llm_caller or call_owen_llm
     try:
-        raw_text, model_name = caller(prompt)
-        parsed = _extract_json_object(raw_text)
+        parsed, model_name, _ = call_owen_for_json(prompt, caller=llm_caller)
     except OwenAPIError as exc:
         return {
             "pipeline_version": "owen-rag-v1",

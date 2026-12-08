@@ -66,6 +66,9 @@ type HTTPAIClient struct {
 
 func NewHTTPAIClient(baseURL, predictPath string, timeout time.Duration) *HTTPAIClient {
 	modelTimeout := timeout / 3
+	if modelTimeout > 30*time.Second {
+		modelTimeout = 30 * time.Second
+	}
 	if modelTimeout < time.Second {
 		modelTimeout = timeout
 	}

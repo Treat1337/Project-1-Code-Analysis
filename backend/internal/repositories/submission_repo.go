@@ -240,7 +240,7 @@ func (r *SubmissionRepository) ProblemStatusesByUser(ctx context.Context, userID
 	return summary, nil
 }
 
-// LabeledErrorStatsByUser counts model predictions until Owen supplies an override.
+// LabeledErrorStatsByUser counts each submission's single active current_label (never individual model predictions).
 func (r *SubmissionRepository) LabeledErrorStatsByUser(ctx context.Context, userID int64) (LabeledErrorStats, error) {
 	labelIDs := []string{
 		"compile_error",
@@ -261,7 +261,7 @@ func (r *SubmissionRepository) LabeledErrorStatsByUser(ctx context.Context, user
 	}
 
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT id, current_label, label_source, model_predictions_json
+		SELECT id, current_label
 		FROM submissions
 		WHERE user_id = ?`,
 		userID,
@@ -271,54 +271,17 @@ func (r *SubmissionRepository) LabeledErrorStatsByUser(ctx context.Context, user
 	}
 	defer rows.Close()
 
-	modelPredictionSubmissionIDs := make(map[int64]bool)
-	modelLabeledSubmissionIDs := make(map[int64]bool)
+	labeledSubmissionIDs := make(map[int64]bool)
 	for rows.Next() {
 		var submissionID int64
 		var labelID string
-		var labelSource string
-		var modelPredictionsJSON string
-		if err := rows.Scan(&submissionID, &labelID, &labelSource, &modelPredictionsJSON); err != nil {
+		if err := rows.Scan(&submissionID, &labelID); err != nil {
 			return LabeledErrorStats{}, fmt.Errorf("scan labeled error stats: %w", err)
 		}
-
-		if labelSource == "owen" || (labelSource == "" && labelID != "") {
-			if normalized := normalizeStatisticsLabel(labelID, true); normalized != "" {
-				stats.Counts[normalized]++
-				stats.TotalLabeledSubmissions++
-			}
-			continue
-		}
-
-		predictions := make(map[string]storedModelPrediction)
-		if err := json.Unmarshal([]byte(modelPredictionsJSON), &predictions); err != nil {
-			predictions = nil
-		}
-		if len(predictions) > 0 {
-			contributed := false
-			for _, modelName := range []string{"astnn", "codebert", "codeclassifier"} {
-				prediction, ok := predictions[modelName]
-				if !ok || !prediction.Available {
-					continue
-				}
-				normalized := normalizeStatisticsLabel(prediction.Label, false)
-				if normalized == "" {
-					continue
-				}
-				stats.Counts[normalized]++
-				contributed = true
-			}
-			if contributed {
-				modelPredictionSubmissionIDs[submissionID] = true
-				modelLabeledSubmissionIDs[submissionID] = true
-				stats.TotalLabeledSubmissions++
-			}
-			continue
-		}
-
 		if normalized := normalizeStatisticsLabel(labelID, true); normalized != "" {
 			stats.Counts[normalized]++
 			stats.TotalLabeledSubmissions++
+			labeledSubmissionIDs[submissionID] = true
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -341,7 +304,8 @@ func (r *SubmissionRepository) LabeledErrorStatsByUser(ctx context.Context, user
 		FROM error_annotations ea
 		JOIN submissions s ON s.id = ea.submission_id
 		WHERE s.user_id = ? AND s.current_label = ''
-		  AND ea.label_id IN (?, ?, ?, ?, ?, ?)`,
+		  AND ea.label_id IN (?, ?, ?, ?, ?, ?)
+		ORDER BY ea.id ASC`,
 		userID,
 		legacyAnnotationLabels[0], legacyAnnotationLabels[1],
 		legacyAnnotationLabels[2], legacyAnnotationLabels[3],
@@ -357,14 +321,13 @@ func (r *SubmissionRepository) LabeledErrorStatsByUser(ctx context.Context, user
 			legacyRows.Close()
 			return LabeledErrorStats{}, fmt.Errorf("scan legacy annotation stats: %w", err)
 		}
-		if modelPredictionSubmissionIDs[submissionID] {
+		// Count at most one label per legacy submission without current_label.
+		if labeledSubmissionIDs[submissionID] {
 			continue
 		}
 		stats.Counts[labelID]++
-		if !modelLabeledSubmissionIDs[submissionID] {
-			modelLabeledSubmissionIDs[submissionID] = true
-			stats.TotalLabeledSubmissions++
-		}
+		labeledSubmissionIDs[submissionID] = true
+		stats.TotalLabeledSubmissions++
 	}
 	if err := legacyRows.Err(); err != nil {
 		legacyRows.Close()
@@ -430,7 +393,7 @@ func (r *SubmissionRepository) LabeledErrorStatsByUser(ctx context.Context, user
 			unknownRows.Close()
 			return LabeledErrorStats{}, fmt.Errorf("scan unknown analysis run: %w", err)
 		}
-		if !modelLabeledSubmissionIDs[submissionID] {
+		if !labeledSubmissionIDs[submissionID] {
 			stats.UnknownAnalyses++
 		}
 	}
@@ -458,11 +421,6 @@ func (r *SubmissionRepository) LabeledErrorStatsByUser(ctx context.Context, user
 		stats.Percentages["unknown_other"] = 0
 	}
 	return stats, nil
-}
-
-type storedModelPrediction struct {
-	Available bool   `json:"available"`
-	Label     string `json:"label"`
 }
 
 func normalizeStatisticsLabel(value string, includeCompileError bool) string {
