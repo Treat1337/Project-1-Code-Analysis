@@ -244,8 +244,8 @@ func TestRunAndSubmitWorkflows(t *testing.T) {
 		if i == 1 {
 			firstSubID = resp.Submission.ID
 		}
-		if resp.Analysis.ServiceStatus.Compiler != "ok" || resp.Analysis.ServiceStatus.AI != "ok" {
-			t.Fatalf("unexpected service status after model labeling: %+v", resp.Analysis.ServiceStatus)
+		if resp.Analysis.ServiceStatus.Compiler != "ok" || resp.Analysis.ServiceStatus.AI != "skipped" {
+			t.Fatalf("unexpected service status after Accepted verdict: %+v", resp.Analysis.ServiceStatus)
 		}
 	}
 
@@ -394,7 +394,18 @@ func TestTwoStageLabelsPersistAndOwenOverridesAtomically(t *testing.T) {
 			}
 		},
 	}
-	env, db := setupCodeTestEnv(t, defaultWorkingCompiler(), ai)
+	waCompiler := stubCompilerClient{
+		fn: func(_ context.Context, _ services.CompilerRequest) (services.CompilerResult, error) {
+			return services.CompilerResult{
+				CompileStatus: "success",
+				Verdict:       "Wrong Answer",
+				Stdout:        "wrong",
+				PassedCount:   0,
+				TotalCount:    1,
+			}, nil
+		},
+	}
+	env, db := setupCodeTestEnv(t, waCompiler, ai)
 	client, csrf := registerAndLogin(t, env, "two_stage_user")
 
 	response, body := postJSON(t, client, env.baseURL+"/api/code/submit", map[string]any{
@@ -414,7 +425,7 @@ func TestTwoStageLabelsPersistAndOwenOverridesAtomically(t *testing.T) {
 			submitted.Submission.CurrentLabel, submitted.Submission.LabelSource)
 	}
 	if submitted.Submission.Status != "completed" ||
-		submitted.Analysis.Compiler.Verdict != "Accepted" {
+		submitted.Analysis.Compiler.Verdict != "Wrong Answer" {
 		t.Fatalf("model label changed the official compiler result: %+v", submitted)
 	}
 	var savedPredictions map[string]services.ModelPrediction
@@ -676,8 +687,8 @@ func TestOwenFallbackUsesRunnerVerdictForFiveFailureKinds(t *testing.T) {
 		if req.Stage != "owen" {
 			return services.AIPredictResult{}, fmt.Errorf("unexpected AI stage %q", req.Stage)
 		}
-		if len(req.ModelPredictions) != 3 {
-			t.Errorf("Owen request received %d model predictions, want 3", len(req.ModelPredictions))
+		if req.SubmissionVerdict != "Compilation Error" && req.SubmissionVerdict != "compile_error" && len(req.ModelPredictions) != 3 {
+			t.Errorf("Owen request received %d model predictions, want 3 (verdict=%q)", len(req.ModelPredictions), req.SubmissionVerdict)
 		}
 		if req.SubmissionVerdict == "" {
 			t.Errorf("Owen request omitted the runner submission verdict")
@@ -861,7 +872,12 @@ func TestSubmitCompileErrorAIServiceFailureTimeoutAndDBError(t *testing.T) {
 			return services.AIPredictResult{}, fmt.Errorf("%w: connection refused", services.ErrAIServiceUnavailable)
 		},
 	}
-	envB, dbB := setupCodeTestEnv(t, defaultWorkingCompiler(), failingAI)
+	waCompB := stubCompilerClient{
+		fn: func(ctx context.Context, req services.CompilerRequest) (services.CompilerResult, error) {
+			return services.CompilerResult{CompileStatus: "success", Verdict: "Wrong Answer"}, nil
+		},
+	}
+	envB, dbB := setupCodeTestEnv(t, waCompB, failingAI)
 	cB, csrfB := registerAndLogin(t, envB, "ai_fail_user")
 
 	r, b = postJSON(t, cB, envB.baseURL+"/api/code/submit", map[string]any{

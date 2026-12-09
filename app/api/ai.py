@@ -119,13 +119,27 @@ def _predict_single_model(request: ClassifyRequest, model_name: str) -> dict[str
         result = dict(prediction)
         result["supported_labels"] = supported_labels
         result["model_version"] = result.get("model_version") or version
-        if result.get("available") and result.get("label") not in PRIMARY_LABELS:
-            result = {
-                "available": False,
-                "reason": f"Model returned unsupported primary label: {result.get('label')!r}",
-                "supported_labels": supported_labels,
-                "model_version": version,
-            }
+        raw_label = result.get("label")
+        if result.get("available"):
+            if not isinstance(raw_label, str) or not raw_label.strip() or any(ch in raw_label for ch in (",", ";", "|", "\n")):
+                result = {
+                    "available": False,
+                    "reason": f"Model returned invalid or multi-label output: {raw_label!r}",
+                    "supported_labels": supported_labels,
+                    "model_version": version,
+                }
+            else:
+                clean_label = raw_label.strip()
+                if clean_label not in PRIMARY_LABELS:
+                    from app.services.taxonomy import get_valid_label_ids
+                    valid_taxonomy = get_valid_label_ids(active_only=True)
+                    if clean_label.upper() not in valid_taxonomy:
+                        result = {
+                            "available": False,
+                            "reason": f"Model returned unsupported primary label: {raw_label!r}",
+                            "supported_labels": supported_labels,
+                            "model_version": version,
+                        }
         return result
     except Exception as exc:
         logger.exception("Model inference failed for %s", model_name)
@@ -383,6 +397,8 @@ def predict_models(request: ClassifyRequest) -> dict[str, Any]:
         output_diff=request.output_diff,
         exit_code=request.exit_code,
         model_predictions=request.model_predictions,
+        consensus_label=request.consensus_label,
+        consensus_status=request.consensus_status,
         problem_description=request.problem_description or desc,
         output_language=request.output_language,
     )

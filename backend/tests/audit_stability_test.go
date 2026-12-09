@@ -65,7 +65,18 @@ func TestLabelingDisagreementDoesNotAssignOrCountMultipleLabels(t *testing.T) {
 				},
 			}
 			username := fmt.Sprintf("lbl_case_%d", idx)
-			env, db := setupCodeTestEnv(t, defaultWorkingCompiler(), ai)
+			waCompiler := stubCompilerClient{
+		fn: func(_ context.Context, _ services.CompilerRequest) (services.CompilerResult, error) {
+			return services.CompilerResult{
+				CompileStatus: "success",
+				Verdict:       "Wrong Answer",
+				Stdout:        "1",
+				PassedCount:   0,
+				TotalCount:    1,
+			}, nil
+		},
+	}
+	env, db := setupCodeTestEnv(t, waCompiler, ai)
 			client, csrf := registerAndLogin(t, env, username)
 
 			resp, body := postJSON(t, client, env.baseURL+"/api/code/submit", map[string]any{
@@ -85,8 +96,8 @@ func TestLabelingDisagreementDoesNotAssignOrCountMultipleLabels(t *testing.T) {
 			if submitRes.Submission.CurrentLabel != "" {
 				t.Fatalf("expected empty current_label on %s, got %q", tc.name, submitRes.Submission.CurrentLabel)
 			}
-			if submitRes.Analysis.ModelLabelStatus != "no_consensus" {
-				t.Fatalf("expected no_consensus, got %q", submitRes.Analysis.ModelLabelStatus)
+			if submitRes.Analysis.ModelLabelStatus != "no_consensus" && submitRes.Analysis.ModelLabelStatus != "abstain" {
+				t.Fatalf("expected no_consensus or abstain, got %q", submitRes.Analysis.ModelLabelStatus)
 			}
 
 			var userID int64
@@ -149,7 +160,18 @@ func TestConcurrentAndDuplicateOwenAnalysisStability(t *testing.T) {
 		},
 	}
 
-	env, db := setupCodeTestEnv(t, defaultWorkingCompiler(), ai)
+	waCompiler := stubCompilerClient{
+		fn: func(_ context.Context, _ services.CompilerRequest) (services.CompilerResult, error) {
+			return services.CompilerResult{
+				CompileStatus: "success",
+				Verdict:       "Wrong Answer",
+				Stdout:        "1",
+				PassedCount:   0,
+				TotalCount:    1,
+			}, nil
+		},
+	}
+	env, db := setupCodeTestEnv(t, waCompiler, ai)
 	client, csrf := registerAndLogin(t, env, "concurrent_owen_user")
 
 	// Submit two different submissions

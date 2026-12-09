@@ -105,29 +105,74 @@ func (r *ErrorAnnotationRepository) ApplyOwenResult(
 	reportJSON string,
 	annotations []models.ErrorAnnotation,
 ) error {
-	if analysisStatus != "completed" && analysisStatus != "unknown" {
-		return fmt.Errorf("invalid analysis status %q", analysisStatus)
+	return r.ApplyOwenPipelineResult(ctx, OwenPipelineUpdate{
+		SubmissionID:    submissionID,
+		UserID:          userID,
+		AnalysisStatus:  analysisStatus,
+		ModelName:       modelName,
+		PipelineVersion: pipelineVersion,
+		CanonicalLabel:  primaryLabel,
+		DiagnosticLabel: primaryLabel,
+		FallbackLabel:   fallbackLabel,
+		FallbackSource:  fallbackSource,
+		OwenStatus:      mapOwenStatusFromAnalysis(analysisStatus, primaryLabel),
+		ReportJSON:      reportJSON,
+		Annotations:     annotations,
+	})
+}
+
+func mapOwenStatusFromAnalysis(analysisStatus, primaryLabel string) string {
+	if analysisStatus == "completed" && primaryLabel != "" {
+		return "SUCCESS"
 	}
-	if primaryLabel != "" && !models.IsPrimaryLabel(primaryLabel) {
-		return fmt.Errorf("invalid Owen primary label %q", primaryLabel)
+	return "FAILED"
+}
+
+type OwenPipelineUpdate struct {
+	SubmissionID    int64
+	UserID          int64
+	AnalysisStatus  string
+	ModelName       string
+	PipelineVersion string
+	CanonicalLabel  string
+	DiagnosticLabel string
+	FallbackLabel   string
+	FallbackSource  string
+	OwenStatus      string
+	Evidence        string
+	ReportJSON      string
+	Annotations     []models.ErrorAnnotation
+}
+
+func (r *ErrorAnnotationRepository) ApplyOwenPipelineResult(ctx context.Context, p OwenPipelineUpdate) error {
+	if p.AnalysisStatus != "completed" && p.AnalysisStatus != "unknown" {
+		return fmt.Errorf("invalid analysis status %q", p.AnalysisStatus)
 	}
-	if fallbackLabel != "" && !models.IsPrimaryLabel(fallbackLabel) {
-		return fmt.Errorf("invalid fallback primary label %q", fallbackLabel)
+	if p.CanonicalLabel != "" && !models.IsPrimaryLabel(p.CanonicalLabel) {
+		return fmt.Errorf("invalid Owen primary label %q", p.CanonicalLabel)
 	}
-	if fallbackSource != "" && fallbackSource != "models" && fallbackSource != "owen" {
-		return fmt.Errorf("invalid fallback label source %q", fallbackSource)
+	if p.FallbackLabel != "" && !models.IsPrimaryLabel(p.FallbackLabel) {
+		return fmt.Errorf("invalid fallback primary label %q", p.FallbackLabel)
+	}
+	if p.FallbackSource != "" && p.FallbackSource != "models" && p.FallbackSource != "owen" {
+		return fmt.Errorf("invalid fallback label source %q", p.FallbackSource)
+	}
+	if p.OwenStatus == "" {
+		p.OwenStatus = mapOwenStatusFromAnalysis(p.AnalysisStatus, p.CanonicalLabel)
 	}
 
 	return database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
 		var owned int
-		if err := tx.QueryRowContext(ctx,
-			`SELECT COUNT(1) FROM submissions WHERE id = ? AND user_id = ?`,
-			submissionID, userID,
-		).Scan(&owned); err != nil {
+		var prevFinalLabel, prevFinalSource string
+		err := tx.QueryRowContext(ctx,
+			`SELECT 1, COALESCE(final_label, ''), COALESCE(final_label_source, '') FROM submissions WHERE id = ? AND user_id = ?`,
+			p.SubmissionID, p.UserID,
+		).Scan(&owned, &prevFinalLabel, &prevFinalSource)
+		if err != nil {
+			if err == sql.ErrNoRows {
+				return ErrSubmissionNotFound
+			}
 			return fmt.Errorf("verify submission ownership: %w", err)
-		}
-		if owned != 1 {
-			return ErrSubmissionNotFound
 		}
 
 		if _, err := tx.ExecContext(ctx, `
@@ -136,14 +181,33 @@ func (r *ErrorAnnotationRepository) ApplyOwenResult(
 		ON CONFLICT(submission_id) DO UPDATE SET
 			analysis_status = excluded.analysis_status,
 			updated_at = CURRENT_TIMESTAMP`,
-			submissionID, analysisStatus,
+			p.SubmissionID, p.AnalysisStatus,
 		); err != nil {
 			return fmt.Errorf("save Owen analysis status: %w", err)
+		}
+
+		finalDiagLabel := p.DiagnosticLabel
+		if finalDiagLabel == "" {
+			finalDiagLabel = p.CanonicalLabel
+		}
+		finalDiagSource := ""
+		if finalDiagLabel != "" {
+			finalDiagSource = "OWEN"
 		}
 
 		if _, err := tx.ExecContext(ctx, `
 		UPDATE submissions
 		SET owen_result_json = CASE WHEN ? <> '' THEN ? ELSE owen_result_json END,
+		    owen_status = ?,
+		    owen_updated_at = CURRENT_TIMESTAMP,
+		    final_label = CASE
+		        WHEN ? <> '' THEN ?
+		        ELSE final_label
+		    END,
+		    final_label_source = CASE
+		        WHEN ? <> '' THEN ?
+		        ELSE final_label_source
+		    END,
 		    current_label = CASE
 		        WHEN ? <> '' THEN ?
 		        WHEN label_source <> 'owen' AND ? <> '' THEN ?
@@ -161,25 +225,40 @@ func (r *ErrorAnnotationRepository) ApplyOwenResult(
 		    END,
 		    owen_label = CASE WHEN ? <> '' THEN ? ELSE owen_label END
 		WHERE id = ? AND user_id = ?`,
-			reportJSON, reportJSON,
-			primaryLabel, primaryLabel, fallbackLabel, fallbackLabel,
-			primaryLabel, fallbackLabel, fallbackSource,
-			primaryLabel, fallbackLabel,
-			primaryLabel, primaryLabel,
-			submissionID, userID,
+			p.ReportJSON, p.ReportJSON,
+			p.OwenStatus,
+			finalDiagLabel, finalDiagLabel,
+			finalDiagLabel, finalDiagSource,
+			p.CanonicalLabel, p.CanonicalLabel, p.FallbackLabel, p.FallbackLabel,
+			p.CanonicalLabel, p.FallbackLabel, p.FallbackSource,
+			p.CanonicalLabel, p.FallbackLabel,
+			p.CanonicalLabel, p.CanonicalLabel,
+			p.SubmissionID, p.UserID,
 		); err != nil {
 			return fmt.Errorf("save Owen primary label: %w", err)
 		}
 
-		if primaryLabel != "" {
+		if finalDiagLabel != "" {
+			if _, err := tx.ExecContext(
+				ctx,
+				`INSERT INTO submission_label_history (
+					submission_id, stage, previous_label, new_label, label_source, status, evidence
+				) VALUES (?, 'OWEN', ?, ?, 'OWEN', ?, ?)`,
+				p.SubmissionID, prevFinalLabel, finalDiagLabel, p.OwenStatus, p.Evidence,
+			); err != nil {
+				return fmt.Errorf("insert Owen label history: %w", err)
+			}
+		}
+
+		if p.CanonicalLabel != "" {
 			if _, err := tx.ExecContext(ctx,
 				`DELETE FROM error_annotations WHERE submission_id = ?`,
-				submissionID,
+				p.SubmissionID,
 			); err != nil {
 				return fmt.Errorf("clear replaced Owen annotations: %w", err)
 			}
 
-			for _, annotation := range annotations {
+			for _, annotation := range p.Annotations {
 				var lineStart, lineEnd any
 				if annotation.LineStart != nil {
 					lineStart = *annotation.LineStart
@@ -192,15 +271,15 @@ func (r *ErrorAnnotationRepository) ApplyOwenResult(
 					submission_id, label_id, line_start, line_end, evidence_source,
 					confidence_note, reason, analysis_status, model_name, pipeline_version
 				) VALUES (?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?)`,
-					submissionID,
+					p.SubmissionID,
 					annotation.LabelID,
 					lineStart,
 					lineEnd,
 					annotation.EvidenceSource,
 					annotation.ConfidenceNote,
 					annotation.Reason,
-					modelName,
-					pipelineVersion,
+					p.ModelName,
+					p.PipelineVersion,
 				); err != nil {
 					return fmt.Errorf("insert Owen annotation: %w", err)
 				}

@@ -854,10 +854,16 @@ int main() {
             error_annotations: data.error_annotations,
             current_label: data.current_label,
             label_source: data.label_source,
+            final_label: data.final_label || data.current_label || "",
+            final_label_source: data.final_label_source || data.label_source || "",
+            consensus_label: data.consensus_label || "",
+            consensus_status: data.consensus_status || "",
           };
           if (state.lastSubmissionAnalysis?.submission && String(state.lastSubmissionAnalysis.submission.id) === String(subId)) {
             state.lastSubmissionAnalysis.submission.current_label = data.current_label || state.lastSubmissionAnalysis.submission.current_label;
             state.lastSubmissionAnalysis.submission.label_source = data.label_source || state.lastSubmissionAnalysis.submission.label_source;
+            state.lastSubmissionAnalysis.submission.final_label = data.final_label || state.lastSubmissionAnalysis.submission.final_label;
+            state.lastSubmissionAnalysis.submission.final_label_source = data.final_label_source || state.lastSubmissionAnalysis.submission.final_label_source;
           }
         } else if (/^\d+$/.test(String(subId)) && Array.isArray(data.error_annotations)) {
           state.aiReport = {
@@ -1684,13 +1690,11 @@ int main() {
       tbody.innerHTML = items.map((s) => {
         const verdict = extractSubmissionVerdict(s);
         const compileAndPipe = `${localizedStatus(s.compile_status || "—")} (${localizedStatus(s.status || "—")})`;
-        const labelSource = s.label_source === "owen"
-          ? t("detail.labelSourceOwen")
-          : s.label_source === "models"
-            ? t("detail.labelSourceModels")
-            : "";
-        const currentLabel = s.current_label
-          ? `<div class="ai-review-meta">${escapeHtml(t("detail.currentLabel"))}: ${escapeHtml(localizedStatus(s.current_label))}${labelSource ? ` · ${escapeHtml(labelSource)}` : ""}</div>`
+        const displayLabel = s.final_label || s.current_label || "";
+        const displaySource = s.final_label_source
+          || (s.label_source === "owen" ? "OWEN" : s.label_source === "models" ? "CONSENSUS" : "");
+        const currentLabel = displayLabel
+          ? `<div class="ai-review-meta">${escapeHtml(t("detail.currentLabel"))}: ${escapeHtml(displayLabel)}${displaySource ? ` · ${escapeHtml(displaySource)}` : ""}</div>`
           : "";
         return `
           <tr>
@@ -1726,15 +1730,14 @@ int main() {
       ).length;
       const groups = [...new Set(labels.map((label) => label.group_name).filter(Boolean))];
       const statusClass = !currentLabel && report.analysis_status === "error" ? "err" : "ok";
-      const primaryLabel = currentLabel || report.primary_label || "";
-      const primaryLabelName = primaryLabel ? localizedStatus(primaryLabel) : "";
-      const primaryLabelSource = report.label_source === "models"
-        ? t("detail.labelSourceModels")
-        : report.label_source === ""
-          ? t("detail.labelSourceRunner")
-        : report.label_source === "owen" || report.primary_label
-          ? t("detail.labelSourceOwen")
-          : "";
+      const primaryLabel = report.final_label || currentLabel || report.primary_label || "";
+      const primaryLabelName = primaryLabel ? (localizedStatus(primaryLabel) || primaryLabel) : "";
+      const primaryLabelSource = report.final_label_source
+        || (report.label_source === "models"
+          ? "CONSENSUS"
+          : report.label_source === ""
+            ? t("detail.labelSourceRunner")
+            : (report.label_source === "owen" || report.primary_label ? "OWEN" : ""));
       const primaryLabelHtml = primaryLabel
         ? `<div class="ai-review-meta" style="margin-top:8px;"><strong>${escapeHtml(t("detail.currentLabel"))}:</strong> <span class="status-pill">${escapeHtml(primaryLabelName)}</span>${primaryLabelSource ? ` <span class="ai-review-meta">(${escapeHtml(primaryLabelSource)})</span>` : ""}${report.primary_label_evidence && (!report.current_label || report.current_label === report.primary_label) ? `<div>${escapeHtml(report.primary_label_evidence)}</div>` : ""}</div>`
         : "";
@@ -2095,20 +2098,23 @@ int main() {
         const diagList = Array.isArray(comp.diagnostics) && comp.diagnostics.length
           ? `<pre class="code-readonly" style="margin-top:8px; color:#ff9c9e;">${escapeHtml(comp.diagnostics.join("\n"))}</pre>`
           : `<div style="margin-top:6px; color: var(--text-muted);">${escapeHtml(t("common.none"))}</div>`;
-        const labelSourceText = sub.label_source === "owen"
-          ? t("detail.labelSourceOwen")
-          : sub.label_source === "models"
-            ? t("detail.labelSourceModels")
-            : "";
-        const currentLabelInfo = sub.current_label
-          ? `<div style="margin-top:6px;"><strong>${escapeHtml(t("detail.currentLabel"))}:</strong> ${escapeHtml(localizedStatus(sub.current_label))}${labelSourceText ? ` · ${escapeHtml(labelSourceText)}` : ""}</div>`
-          : analysis.model_label_status === "no_consensus"
-            ? `<div class="ai-review-meta" style="margin-top:6px;">${escapeHtml(t("detail.noModelConsensus"))}</div>`
-            : analysis.model_label_status === "unavailable"
-              ? `<div class="ai-review-meta" style="margin-top:6px;">${escapeHtml(t("detail.modelsUnavailable"))}</div>`
-              : "";
+        const execVerdict = sub.execution_verdict || verdict;
+        const displayFinalLabel = sub.final_label || sub.current_label || "";
+        const displayFinalSource = sub.final_label_source
+          || (sub.label_source === "owen" ? "OWEN" : sub.label_source === "models" ? "CONSENSUS" : "");
+        const hasModelLabels = Boolean(sub.astnn_label || sub.codebert_label || sub.classifier_label);
+        const consensusBox = hasModelLabels
+          ? `<div style="margin-top:8px; padding:8px 10px; border:1px solid var(--border); border-radius:6px; font-size:12px;">
+              <div><strong>Three-Model Consensus:</strong> <span class="status-pill">${escapeHtml(sub.consensus_status || "ABSTAIN")}</span>${sub.consensus_label ? ` → <code>${escapeHtml(sub.consensus_label)}</code>` : ""}</div>
+              <div style="margin-top:4px; color:var(--text-secondary);">ASTNN: <code>${escapeHtml(sub.astnn_label || "—")}</code> | CodeBERT: <code>${escapeHtml(sub.codebert_label || "—")}</code> | CodeClassifier: <code>${escapeHtml(sub.classifier_label || "—")}</code></div>
+            </div>`
+          : "";
+        const currentLabelInfo = displayFinalLabel
+          ? `<div style="margin-top:6px;"><strong>Final Diagnostic Label:</strong> <code>${escapeHtml(displayFinalLabel)}</code>${displayFinalSource ? ` · <strong>Label Source:</strong> <span>${escapeHtml(displayFinalSource)}</span>` : ""}</div>`
+          : `<div class="ai-review-meta" style="margin-top:6px;"><strong>Final Diagnostic Label:</strong> ${escapeHtml(analysis.model_label_status === "accepted_no_error" ? "None (Accepted)" : t("detail.noModelConsensus"))}</div>`;
         document.getElementById("detailCompilerBox").innerHTML = `
-          <div>${escapeHtml(t("detail.compileStatus"))} <strong>${escapeHtml(localizedStatus(comp.status || sub.compile_status || "—"))}</strong> | ${escapeHtml(t("detail.execTime"))} <strong>${comp.execution_time_ms ?? 0} ms</strong></div>
+          <div><strong>Execution Verdict:</strong> <code>${escapeHtml(execVerdict)}</code> | ${escapeHtml(t("detail.compileStatus"))} <strong>${escapeHtml(localizedStatus(comp.status || sub.compile_status || "—"))}</strong> | ${escapeHtml(t("detail.execTime"))} <strong>${comp.execution_time_ms ?? 0} ms</strong></div>
+          ${consensusBox}
           ${currentLabelInfo}
           ${diagList}
         `;

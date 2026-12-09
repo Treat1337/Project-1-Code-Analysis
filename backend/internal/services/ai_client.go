@@ -29,6 +29,8 @@ type AIPredictRequest struct {
 	OutputDiff         string                     `json:"output_diff,omitempty"`
 	ExitCode           int                        `json:"exit_code,omitempty"`
 	ModelPredictions   map[string]ModelPrediction `json:"model_predictions,omitempty"`
+	ConsensusLabel     string                     `json:"consensus_label,omitempty"`
+	ConsensusStatus    string                     `json:"consensus_status,omitempty"`
 	SubmissionID       string                     `json:"submission_id,omitempty"`
 	Verdict            string                     `json:"verdict,omitempty"`
 	SubmissionVerdict  string                     `json:"submission_verdict,omitempty"`

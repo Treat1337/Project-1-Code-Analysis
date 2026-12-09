@@ -89,6 +89,8 @@ class ClassifyRequest(BaseModel):
     output_diff: str = Field(default="", max_length=8192)
     exit_code: int | None = None
     model_predictions: dict[str, object] = Field(default_factory=dict)
+    consensus_label: str = Field(default="", max_length=128)
+    consensus_status: str = Field(default="", max_length=32)
     output_language: str = Field(default="vi", pattern=r"^(vi|en)$")
     submission_id: str = Field(default="")
     verdict: str = Field(default="", max_length=64)

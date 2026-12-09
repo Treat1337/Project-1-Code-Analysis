@@ -125,6 +125,8 @@ def build_owen_annotation_prompt(
     output_diff: str = "",
     exit_code: int | None = None,
     model_predictions: dict[str, Any] | None = None,
+    consensus_label: str = "",
+    consensus_status: str = "",
     problem_description: str = "",
     db_path: Path | None = None,
     output_language: str = "vi",
@@ -184,6 +186,8 @@ def build_owen_annotation_prompt(
         f"- expected_stdout: {expected_stdout.strip()[:1500] or '(none)'}\n"
         f"- output_diff: {output_diff.strip()[:1500] or '(none)'}\n"
         f"- model_predictions: {predictions_block}\n"
+        f"- consensus_status: {consensus_status or 'unknown'}\n"
+        f"- consensus_label: {consensus_label or '(none)'}\n"
         f"- problem_description: {desc_block}\n\n"
         "NUMBERED SOURCE CODE:\n"
         f"```cpp\n{numbered}\n```\n\n"
@@ -735,6 +739,8 @@ def annotate_submission(
     output_diff: str = "",
     exit_code: int | None = None,
     model_predictions: dict[str, Any] | None = None,
+    consensus_label: str = "",
+    consensus_status: str = "",
     problem_description: str = "",
     llm_caller: Any = None,
     db_path: Path | None = None,
@@ -754,6 +760,8 @@ def annotate_submission(
         output_diff=output_diff,
         exit_code=exit_code,
         model_predictions=model_predictions,
+        consensus_label=consensus_label,
+        consensus_status=consensus_status,
         problem_description=problem_description,
         db_path=db_path,
         output_language=output_language,
@@ -779,20 +787,24 @@ def annotate_submission(
         warnings=warnings,
     )
 
+    has_blocking_issue = any(
+        "Contradictory" in issue or "out of bounds" in issue
+        for issue in verification["issues"]
+    )
+    can_override_primary = (
+        validated.classification_status == "classified"
+        and not validated.insufficient_evidence
+        and not validated.needs_review
+        and not has_blocking_issue
+        and bool(validated.primary_label)
+    )
     record = {
         "submission_id": submission_id,
         "problem_id": problem_id,
         "original_verdict": original_verdict,
         "classification_status": validated.classification_status,
         "labels": [lbl.model_dump() for lbl in validated.labels],
-        "primary_label": (
-            validated.primary_label
-            if validated.classification_status == "classified"
-            and not validated.insufficient_evidence
-            and not validated.needs_review
-            and not verification["needs_review"]
-            else None
-        ),
+        "primary_label": validated.primary_label if can_override_primary else None,
         "primary_label_evidence": validated.primary_label_evidence,
         "insufficient_evidence": validated.insufficient_evidence,
         "needs_review": validated.needs_review or verification["needs_review"],

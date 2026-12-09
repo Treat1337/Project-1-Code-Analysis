@@ -59,6 +59,9 @@ type ServiceStatusMap struct {
 type StructuredAnalysisResult struct {
 	OwenRAG          map[string]any          `json:"owen_rag,omitempty"`
 	Compiler         CompilerAnalysisSummary `json:"compiler"`
+	ExecutionVerdict string                  `json:"execution_verdict,omitempty"`
+	ConsensusStatus  string                  `json:"consensus_status,omitempty"`
+	ConsensusLabel   string                  `json:"consensus_label,omitempty"`
 	ModelLabelStatus string                  `json:"model_label_status,omitempty"`
 	ModelLabelReason string                  `json:"model_label_reason,omitempty"`
 	ModelVersion     map[string]string       `json:"model_version,omitempty"`
@@ -74,11 +77,16 @@ type SubmitResponse struct {
 }
 
 type SubmissionAIAnalysis struct {
-	Annotations    []models.ErrorAnnotation
-	OwenReport     map[string]any
-	AnalysisStatus string
-	CurrentLabel   string
-	LabelSource    string
+	Annotations      []models.ErrorAnnotation
+	OwenReport       map[string]any
+	AnalysisStatus   string
+	CurrentLabel     string
+	LabelSource      string
+	FinalLabel       string
+	FinalLabelSource string
+	ConsensusLabel   string
+	ConsensusStatus  string
+	OwenStatus       string
 }
 
 type CodeService struct {
@@ -236,19 +244,50 @@ func (s *CodeService) Submit(ctx context.Context, userID int64, input CodeSubmit
 		}
 	}
 
+	executionVerdict, shouldRunModels, compilerLabel := classifyExecutionVerdict(compErr, compPtr)
+
 	analysis := StructuredAnalysisResult{
-		Compiler:        compilerSummary,
-		ModelVersion:    make(map[string]string),
-		PipelineVersion: s.pipelineVersion,
-		ServiceStatus:   svcStatus,
+		Compiler:         compilerSummary,
+		ExecutionVerdict: executionVerdict,
+		ConsensusStatus:  "ABSTAIN",
+		ModelVersion:     make(map[string]string),
+		PipelineVersion:  s.pipelineVersion,
+		ServiceStatus:    svcStatus,
 	}
 
 	var modelVersionStr string
 	modelPredictions := make(map[string]ModelPrediction, len(requiredModelPredictions))
 	currentLabel := ""
 	modelLabelSource := ""
+	finalLabel := ""
+	finalLabelSource := ""
+	consensusOutcome := ConsensusOutcome{Status: "ABSTAIN"}
+	historyStage := "COMPILER/JUDGE"
+	historyEvidence := ""
 	var modelPredictionsJSON string
-	if s.ai != nil {
+
+	if !shouldRunModels {
+		svcStatus.AI = "skipped"
+		switch executionVerdict {
+		case "COMPILATION_ERROR":
+			currentLabel = compilerLabel
+			finalLabel = "COMPILATION_ERROR"
+			finalLabelSource = "COMPILER/JUDGE"
+			analysis.ModelLabelStatus = "skipped_compile_error"
+			analysis.ModelLabelReason = "compilation error determined by compiler verdict"
+			historyEvidence = "Compilation error from compiler diagnostics"
+		case "ACCEPTED":
+			analysis.ModelLabelStatus = "accepted_no_error"
+			analysis.ModelLabelReason = "code accepted; no error diagnostic label assigned"
+			historyEvidence = "All test cases passed"
+		case "INTERNAL_ERROR":
+			analysis.ModelLabelStatus = "skipped_internal_error"
+			analysis.ModelLabelReason = "execution service internal error; no user error label assigned"
+		default:
+			analysis.ModelLabelStatus = "skipped_unknown_verdict"
+			analysis.ModelLabelReason = "execution verdict unknown; insufficient evidence to label"
+		}
+	} else if s.ai != nil {
 		diagnostics := strings.Join(compilerSummary.Diagnostics, "\n")
 		if compPtr != nil && compPtr.Stderr != "" && !strings.Contains(diagnostics, compPtr.Stderr) {
 			diagnostics = strings.TrimSpace(diagnostics + "\n" + compPtr.Stderr)
@@ -273,7 +312,7 @@ func (s *CodeService) Submit(ctx context.Context, userID int64, input CodeSubmit
 		cancelModels()
 		if modelErr != nil {
 			svcStatus.AI = "unavailable"
-			analysis.ModelLabelStatus = "unavailable"
+			analysis.ModelLabelStatus = "abstain"
 			analysis.ModelLabelReason = modelErr.Error()
 		} else {
 			for name, prediction := range modelResult.ModelPredictions {
@@ -287,14 +326,25 @@ func (s *CodeService) Submit(ctx context.Context, userID int64, input CodeSubmit
 					analysis.ModelVersion[name] = version
 				}
 			}
-			label, reason := aggregateModelPredictions(modelPredictions, compilerSummary.Verdict)
-			currentLabel = label
-			analysis.ModelLabelReason = reason
-			if label != "" {
+			consensusOutcome = evaluateThreeModelConsensus(modelPredictions, executionVerdict)
+			analysis.ConsensusStatus = consensusOutcome.Status
+			analysis.ConsensusLabel = consensusOutcome.ConsensusLabel
+			analysis.ModelLabelReason = consensusOutcome.Reason
+			historyStage = "CONSENSUS"
+			switch consensusOutcome.Status {
+			case "AGREED":
+				currentLabel = consensusOutcome.CanonicalLabel
 				modelLabelSource = "models"
+				finalLabel = consensusOutcome.ConsensusLabel
+				finalLabelSource = "CONSENSUS"
 				analysis.ModelLabelStatus = "assigned"
-			} else {
+				historyEvidence = "Unanimous 3-model consensus"
+			case "DISAGREED":
 				analysis.ModelLabelStatus = "no_consensus"
+				historyEvidence = consensusOutcome.Reason
+			default:
+				analysis.ModelLabelStatus = "abstain"
+				historyEvidence = consensusOutcome.Reason
 			}
 			availableCount := 0
 			for _, name := range requiredModelPredictions {
@@ -361,19 +411,28 @@ func (s *CodeService) Submit(ctx context.Context, userID int64, input CodeSubmit
 	updateCtx, cancelUpdate := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancelUpdate()
 
-	updatedSub, updateErr := s.submissions.UpdateResultWithLabels(
-		updateCtx,
-		sub.ID,
-		userID,
-		overallStatus,
-		&compileStatus,
-		&analysisJSON,
-		errSummaryPtr,
-		modelVersionPtr,
-		&modelPredictionsJSON,
-		currentLabel,
-		modelLabelSource,
-	)
+	updatedSub, updateErr := s.submissions.UpdateResultWithPipeline(updateCtx, repositories.SubmissionLabelPipelineUpdate{
+		SubmissionID:         sub.ID,
+		UserID:               userID,
+		Status:               overallStatus,
+		CompileStatus:        &compileStatus,
+		AnalysisResult:       &analysisJSON,
+		ErrorSummary:         errSummaryPtr,
+		ModelVersion:         modelVersionPtr,
+		ModelPredictionsJSON: &modelPredictionsJSON,
+		ExecutionVerdict:     executionVerdict,
+		ASTNNLabel:           consensusOutcome.ASTNNLabel,
+		CodeBERTLabel:        consensusOutcome.CodeBERTLabel,
+		ClassifierLabel:      consensusOutcome.ClassifierLabel,
+		ConsensusLabel:       consensusOutcome.ConsensusLabel,
+		ConsensusStatus:      consensusOutcome.Status,
+		FinalLabel:           finalLabel,
+		FinalLabelSource:     finalLabelSource,
+		CurrentLabel:         currentLabel,
+		LabelSource:          modelLabelSource,
+		HistoryStage:         historyStage,
+		HistoryEvidence:      historyEvidence,
+	})
 	if updateErr != nil {
 		log.Printf(
 			"event=labeling_save_error submission_id=%d current_label=%q label_source=%q status=%q err=%q",
@@ -496,6 +555,8 @@ func (s *CodeService) AnalyzeSubmission(ctx context.Context, submissionID, userI
 			OutputDiff:        analysis.Compiler.OutputDiff,
 			ExitCode:          analysis.Compiler.ExitCode,
 			ModelPredictions:  modelPredictions,
+			ConsensusLabel:    sub.ConsensusLabel,
+			ConsensusStatus:   sub.ConsensusStatus,
 			SubmissionID:      fmt.Sprintf("%d", sub.ID),
 			Verdict:           verdict,
 			SubmissionVerdict: verdict,
@@ -570,10 +631,49 @@ func (s *CodeService) AnalyzeSubmission(ctx context.Context, submissionID, userI
 		reportJSONStr = string(reportJSON)
 	}
 
-	if err := s.errorAnnotations.ApplyOwenResult(
-		ctx, sub.ID, userID, owenAnalysisStatus, modelName, pipelineVersion,
-		owenLabel, fallbackLabel, fallbackSource, reportJSONStr, rawAnnotations,
-	); err != nil {
+	owenEvidence, _ := result.OwenRAG["primary_label_evidence"].(string)
+	owenDiagnostic := owenLabel
+	if owenLabel != "" {
+		if rawLabels, ok := result.OwenRAG["labels"].([]any); ok {
+			for _, raw := range rawLabels {
+				item, ok := raw.(map[string]any)
+				if !ok {
+					continue
+				}
+				lblID, _ := item["label_id"].(string)
+				lblID = strings.TrimSpace(lblID)
+				if lblID != "" && lblID != "UNKNOWN_OR_INSUFFICIENT_INFO" && lblID != "QUALITY_NO_ERROR" {
+					owenDiagnostic = lblID
+					break
+				}
+			}
+		}
+	}
+
+	owenStatus := "FAILED"
+	if !owenFailed {
+		if owenAnalysisStatus == "completed" {
+			owenStatus = "SUCCESS"
+		} else if classificationStatus, _ := result.OwenRAG["classification_status"].(string); classificationStatus != "" && classificationStatus != "error" {
+			owenStatus = "SUCCESS"
+		}
+	}
+
+	if err := s.errorAnnotations.ApplyOwenPipelineResult(ctx, repositories.OwenPipelineUpdate{
+		SubmissionID:    sub.ID,
+		UserID:          userID,
+		AnalysisStatus:  owenAnalysisStatus,
+		ModelName:       modelName,
+		PipelineVersion: pipelineVersion,
+		CanonicalLabel:  owenLabel,
+		DiagnosticLabel: owenDiagnostic,
+		FallbackLabel:   fallbackLabel,
+		FallbackSource:  fallbackSource,
+		OwenStatus:      owenStatus,
+		Evidence:        owenEvidence,
+		ReportJSON:      reportJSONStr,
+		Annotations:     rawAnnotations,
+	}); err != nil {
 		log.Printf(
 			"event=owen_analysis_end request_id=%s submission_id=%d duration_ms=%d ai_status=%q db_status=error err=%q",
 			requestID, sub.ID, time.Since(started).Milliseconds(), owenStatusRaw, err.Error(),
@@ -603,11 +703,16 @@ func (s *CodeService) AnalyzeSubmission(ctx context.Context, submissionID, userI
 	)
 
 	return SubmissionAIAnalysis{
-		Annotations:    savedAnnotations,
-		OwenReport:     result.OwenRAG,
-		AnalysisStatus: owenAnalysisStatus,
-		CurrentLabel:   updated.CurrentLabel,
-		LabelSource:    updated.LabelSource,
+		Annotations:      savedAnnotations,
+		OwenReport:       result.OwenRAG,
+		AnalysisStatus:   owenAnalysisStatus,
+		CurrentLabel:     updated.CurrentLabel,
+		LabelSource:      updated.LabelSource,
+		FinalLabel:       updated.FinalLabel,
+		FinalLabelSource: updated.FinalLabelSource,
+		ConsensusLabel:   updated.ConsensusLabel,
+		ConsensusStatus:  updated.ConsensusStatus,
+		OwenStatus:       updated.OwenStatus,
 	}, nil
 }
 

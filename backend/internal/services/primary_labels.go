@@ -8,37 +8,141 @@ import (
 
 var requiredModelPredictions = []string{"astnn", "codebert", "codeclassifier"}
 
-func aggregateModelPredictions(predictions map[string]ModelPrediction, officialVerdict string) (string, string) {
-	var consensus string
-	for index, modelName := range requiredModelPredictions {
+var validTaxonomyDiagnosticLabels = map[string]bool{
+	"LOGIC_WRONG_CONDITION_OR_BRANCH":       true,
+	"LOGIC_WRONG_COMPUTATION_OR_ALGORITHM":  true,
+	"LOGIC_MISSING_EDGE_CASE":               true,
+	"PERF_INEFFICIENT_LOGIC":                true,
+	"MEMORY_INVALID_ACCESS_OR_BOUNDS":       true,
+	"MEMORY_LIFECYCLE_ERROR":                true,
+	"RUNTIME_ARITHMETIC_OR_EXCEPTION":       true,
+	"RUNTIME_LOOP_OR_STACK_OVERFLOW":        true,
+	"TYPE_DECLARATION_OR_SCOPE":             true,
+	"TYPE_MISMATCH_OR_OVERFLOW":             true,
+	"IO_INPUT_ERROR":                        true,
+	"IO_OUTPUT_ERROR":                       true,
+	"SYNTAX_ERROR":                          true,
+	"COMPILE_LINK_OR_TYPE_ERROR":            true,
+	"DESIGN_STRUCTURE_ISSUE":                true,
+	"QUALITY_POTENTIAL_ISSUE":               true,
+	"QUALITY_NO_ERROR":                      true,
+	"UNKNOWN_OR_INSUFFICIENT_INFO":          true,
+}
+
+type ConsensusOutcome struct {
+	ASTNNLabel      string
+	CodeBERTLabel   string
+	ClassifierLabel string
+	ConsensusLabel  string
+	CanonicalLabel  string
+	Status          string // AGREED | DISAGREED | ABSTAIN
+	Reason          string
+}
+
+// classifyExecutionVerdict maps compiler/runner output to a Tier-1 Execution Verdict
+// and determines whether Tier-2 (3-Model Consensus) should be invoked.
+func classifyExecutionVerdict(compErr error, compRes *CompilerResult) (verdict string, shouldRunModels bool, compilerLabel string) {
+	if compErr != nil || compRes == nil {
+		return "INTERNAL_ERROR", false, ""
+	}
+	if compRes.CompileStatus == "compile_error" || normalizePrimaryLabel(compRes.Verdict) == "compile_error" {
+		return "COMPILATION_ERROR", false, "compile_error"
+	}
+	switch normalizePrimaryLabel(compRes.Verdict) {
+	case "accepted":
+		return "ACCEPTED", false, ""
+	case "wrong_answer", "presentation_error", "output_limit_exceeded":
+		return "WRONG_ANSWER", true, ""
+	case "time_limit_exceeded":
+		return "TIME_LIMIT_EXCEEDED", true, ""
+	case "memory_limit_exceeded":
+		return "MEMORY_LIMIT_EXCEEDED", true, ""
+	case "runtime_error":
+		return "RUNTIME_ERROR", true, ""
+	default:
+		if compRes.ExitCode != 0 {
+			return "RUNTIME_ERROR", true, ""
+		}
+		return "UNKNOWN", false, ""
+	}
+}
+
+func normalizeModelDiagnosticLabel(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, ",;|/\n\r\t") {
+		return "", false
+	}
+	upper := strings.ToUpper(strings.NewReplacer("-", "_", " ", "_").Replace(trimmed))
+	if validTaxonomyDiagnosticLabels[upper] {
+		return upper, true
+	}
+	canonical := normalizePrimaryLabel(trimmed)
+	if models.IsPrimaryLabel(canonical) {
+		return canonical, true
+	}
+	return "", false
+}
+
+func evaluateThreeModelConsensus(predictions map[string]ModelPrediction, executionVerdict string) ConsensusOutcome {
+	outcome := ConsensusOutcome{Status: "ABSTAIN"}
+	resolved := make(map[string]string, len(requiredModelPredictions))
+
+	for _, modelName := range requiredModelPredictions {
 		prediction, ok := predictions[modelName]
 		if !ok || !prediction.Available {
-			return "", "one or more classifiers are unavailable"
+			outcome.Reason = "one or more classifiers are unavailable"
+			return outcome
 		}
-		predictionLabel := normalizePrimaryLabel(prediction.Label)
-		if !models.IsPrimaryLabel(predictionLabel) {
-			return "", "one or more classifiers returned an unsupported label"
+		label, valid := normalizeModelDiagnosticLabel(prediction.Label)
+		if !valid || label == "UNKNOWN_OR_INSUFFICIENT_INFO" {
+			outcome.Reason = "one or more classifiers returned an invalid or empty label"
+			return outcome
 		}
-		if index == 0 {
-			consensus = predictionLabel
-			continue
-		}
-		if predictionLabel != consensus {
-			return "", "classifiers disagree; no primary label was assigned"
-		}
+		resolved[modelName] = label
 	}
 
-	normalizedVerdict := normalizePrimaryLabel(officialVerdict)
-	if consensus == "accepted" && normalizedVerdict != "accepted" {
-		return "", "classifiers cannot establish Accepted without an Accepted compiler verdict"
+	outcome.ASTNNLabel = resolved["astnn"]
+	outcome.CodeBERTLabel = resolved["codebert"]
+	outcome.ClassifierLabel = resolved["codeclassifier"]
+
+	if outcome.ASTNNLabel != outcome.CodeBERTLabel || outcome.ASTNNLabel != outcome.ClassifierLabel {
+		outcome.Status = "DISAGREED"
+		outcome.Reason = "classifiers disagree; no diagnostic label was assigned"
+		return outcome
 	}
-	if normalizedVerdict == "compile_error" && consensus != "compile_error" {
-		return "", "compile failure cannot be classified as a runtime or output verdict"
+
+	consensus := outcome.ASTNNLabel
+	canonical := normalizePrimaryLabel(consensus)
+	normalizedVerdict := normalizePrimaryLabel(executionVerdict)
+
+	if canonical == "accepted" && normalizedVerdict != "accepted" {
+		outcome.Status = "ABSTAIN"
+		outcome.Reason = "classifiers cannot establish Accepted without an Accepted execution verdict"
+		return outcome
 	}
-	if consensus == "compile_error" && normalizedVerdict != "compile_error" {
-		return "", "classifiers cannot establish a compile error without compiler evidence"
+	if canonical == "compile_error" && normalizedVerdict != "compile_error" {
+		outcome.Status = "ABSTAIN"
+		outcome.Reason = "classifiers cannot establish a compile error without compiler evidence"
+		return outcome
 	}
-	return consensus, ""
+	if normalizedVerdict == "compile_error" && canonical != "compile_error" {
+		outcome.Status = "ABSTAIN"
+		outcome.Reason = "compile failure cannot be classified as a runtime or output verdict"
+		return outcome
+	}
+
+	outcome.Status = "AGREED"
+	outcome.ConsensusLabel = consensus
+	outcome.CanonicalLabel = canonical
+	return outcome
+}
+
+func aggregateModelPredictions(predictions map[string]ModelPrediction, officialVerdict string) (string, string) {
+	outcome := evaluateThreeModelConsensus(predictions, officialVerdict)
+	if outcome.Status != "AGREED" {
+		return "", outcome.Reason
+	}
+	return outcome.CanonicalLabel, ""
 }
 
 func normalizePrimaryLabel(value string) string {

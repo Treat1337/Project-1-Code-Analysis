@@ -25,14 +25,18 @@ func NewSubmissionRepository(db *sql.DB) *SubmissionRepository {
 	return &SubmissionRepository{db: db}
 }
 
+const submissionSelectColumns = `id, user_id, source_code, language, problem_id, status,
+		compile_status, analysis_result, error_summary, model_version,
+		execution_verdict, astnn_label, codebert_label, classifier_label,
+		consensus_label, consensus_status, final_label, final_label_source,
+		current_label, label_source, label_updated_at, model_predictions_json,
+		owen_label, owen_status, owen_updated_at, owen_result_json, created_at`
+
 // GetByRequestIDForUser returns an existing submission for (userID, requestID) if present.
 func (r *SubmissionRepository) GetByRequestIDForUser(ctx context.Context, userID int64, requestID string) (models.Submission, error) {
 	sub, err := scanSubmissionRow(r.db.QueryRowContext(
 		ctx,
-		`SELECT id, user_id, source_code, language, problem_id, status,
-		        compile_status, analysis_result, error_summary, model_version,
-		        current_label, label_source, label_updated_at, model_predictions_json,
-		        owen_label, owen_result_json, created_at
+		`SELECT `+submissionSelectColumns+`
 		 FROM submissions
 		 WHERE user_id = ? AND request_id = ?`,
 		userID, requestID,
@@ -82,10 +86,7 @@ func (r *SubmissionRepository) CreateProcessing(
 
 		sub, err = scanSubmissionRow(tx.QueryRowContext(
 			ctx,
-			`SELECT id, user_id, source_code, language, problem_id, status,
-			        compile_status, analysis_result, error_summary, model_version,
-			        current_label, label_source, label_updated_at, model_predictions_json,
-			        owen_label, owen_result_json, created_at
+			`SELECT `+submissionSelectColumns+`
 			 FROM submissions WHERE id = ?`,
 			id,
 		))
@@ -112,6 +113,96 @@ func (r *SubmissionRepository) UpdateResult(
 	)
 }
 
+type SubmissionLabelPipelineUpdate struct {
+	SubmissionID         int64
+	UserID               int64
+	Status               string
+	CompileStatus        *string
+	AnalysisResult       *string
+	ErrorSummary         *string
+	ModelVersion         *string
+	ModelPredictionsJSON *string
+	ExecutionVerdict     string
+	ASTNNLabel           string
+	CodeBERTLabel        string
+	ClassifierLabel      string
+	ConsensusLabel       string
+	ConsensusStatus      string
+	FinalLabel           string
+	FinalLabelSource     string
+	CurrentLabel         string
+	LabelSource          string
+	HistoryStage         string
+	HistoryEvidence      string
+}
+
+func (r *SubmissionRepository) UpdateResultWithPipeline(ctx context.Context, p SubmissionLabelPipelineUpdate) (models.Submission, error) {
+	var sub models.Submission
+	if p.ConsensusStatus == "" {
+		p.ConsensusStatus = "ABSTAIN"
+	}
+
+	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(
+			ctx,
+			`UPDATE submissions
+			 SET status = ?, compile_status = ?, analysis_result = ?, error_summary = ?, model_version = ?,
+			     execution_verdict = ?,
+			     astnn_label = ?,
+			     codebert_label = ?,
+			     classifier_label = ?,
+			     consensus_label = ?,
+			     consensus_status = ?,
+			     final_label = CASE WHEN final_label_source = 'OWEN' OR label_source = 'owen' THEN final_label ELSE ? END,
+			     final_label_source = CASE WHEN final_label_source = 'OWEN' OR label_source = 'owen' THEN final_label_source ELSE ? END,
+			     current_label = CASE WHEN label_source = 'owen' THEN current_label ELSE ? END,
+			     label_source = CASE WHEN label_source = 'owen' THEN label_source ELSE ? END,
+			     label_updated_at = CASE
+			         WHEN label_source = 'owen' THEN label_updated_at
+			         WHEN ? = '' AND ? = '' THEN NULL
+			         ELSE CURRENT_TIMESTAMP
+			     END,
+			     model_predictions_json = COALESCE(?, model_predictions_json)
+			 WHERE id = ? AND user_id = ?`,
+			p.Status, p.CompileStatus, p.AnalysisResult, p.ErrorSummary, p.ModelVersion,
+			p.ExecutionVerdict, p.ASTNNLabel, p.CodeBERTLabel, p.ClassifierLabel,
+			p.ConsensusLabel, p.ConsensusStatus,
+			p.FinalLabel, p.FinalLabelSource,
+			p.CurrentLabel, p.LabelSource, p.CurrentLabel, p.FinalLabel,
+			p.ModelPredictionsJSON, p.SubmissionID, p.UserID,
+		)
+		if err != nil {
+			return fmt.Errorf("update submission: %w", err)
+		}
+		affected, _ := res.RowsAffected()
+		if affected == 0 {
+			return ErrSubmissionNotFound
+		}
+
+		if p.HistoryStage != "" {
+			if _, err := tx.ExecContext(
+				ctx,
+				`INSERT INTO submission_label_history (
+					submission_id, stage, previous_label, new_label, label_source, status, evidence
+				) VALUES (?, ?, '', ?, ?, ?, ?)`,
+				p.SubmissionID, p.HistoryStage, p.FinalLabel, p.FinalLabelSource, p.ConsensusStatus, p.HistoryEvidence,
+			); err != nil {
+				return fmt.Errorf("insert submission label history: %w", err)
+			}
+		}
+
+		sub, err = scanSubmissionRow(tx.QueryRowContext(
+			ctx,
+			`SELECT `+submissionSelectColumns+`
+			 FROM submissions WHERE id = ? AND user_id = ?`,
+			p.SubmissionID, p.UserID,
+		))
+		return err
+	})
+
+	return sub, err
+}
+
 func (r *SubmissionRepository) UpdateResultWithLabels(
 	ctx context.Context,
 	submissionID int64,
@@ -125,46 +216,30 @@ func (r *SubmissionRepository) UpdateResultWithLabels(
 	currentLabel string,
 	labelSource string,
 ) (models.Submission, error) {
-	var sub models.Submission
-
-	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(
-			ctx,
-			`UPDATE submissions
-			 SET status = ?, compile_status = ?, analysis_result = ?, error_summary = ?, model_version = ?,
-			     current_label = CASE WHEN label_source = 'owen' THEN current_label ELSE ? END,
-			     label_source = CASE WHEN label_source = 'owen' THEN label_source ELSE ? END,
-			     label_updated_at = CASE
-			         WHEN label_source = 'owen' THEN label_updated_at
-			         WHEN ? = '' THEN NULL
-			         ELSE CURRENT_TIMESTAMP
-			     END,
-			     model_predictions_json = COALESCE(?, model_predictions_json)
-			 WHERE id = ? AND user_id = ?`,
-			status, compileStatus, analysisResult, errorSummary, modelVersion,
-			currentLabel, labelSource, currentLabel, modelPredictionsJSON, submissionID, userID,
-		)
-		if err != nil {
-			return fmt.Errorf("update submission: %w", err)
-		}
-		affected, _ := res.RowsAffected()
-		if affected == 0 {
-			return ErrSubmissionNotFound
-		}
-
-		sub, err = scanSubmissionRow(tx.QueryRowContext(
-			ctx,
-			`SELECT id, user_id, source_code, language, problem_id, status,
-			        compile_status, analysis_result, error_summary, model_version,
-			        current_label, label_source, label_updated_at, model_predictions_json,
-			        owen_label, owen_result_json, created_at
-			 FROM submissions WHERE id = ? AND user_id = ?`,
-			submissionID, userID,
-		))
-		return err
+	finalSource := ""
+	consensusStatus := "ABSTAIN"
+	consensusLabel := ""
+	if labelSource == "models" && currentLabel != "" {
+		finalSource = "CONSENSUS"
+		consensusStatus = "AGREED"
+		consensusLabel = currentLabel
+	}
+	return r.UpdateResultWithPipeline(ctx, SubmissionLabelPipelineUpdate{
+		SubmissionID:         submissionID,
+		UserID:               userID,
+		Status:               status,
+		CompileStatus:        compileStatus,
+		AnalysisResult:       analysisResult,
+		ErrorSummary:         errorSummary,
+		ModelVersion:         modelVersion,
+		ModelPredictionsJSON: modelPredictionsJSON,
+		ConsensusLabel:       consensusLabel,
+		ConsensusStatus:      consensusStatus,
+		FinalLabel:           currentLabel,
+		FinalLabelSource:     finalSource,
+		CurrentLabel:         currentLabel,
+		LabelSource:          labelSource,
 	})
-
-	return sub, err
 }
 
 // SubmissionStats holds verified submission counts derived strictly from compiler/execution verdicts.
@@ -510,10 +585,7 @@ func (r *SubmissionRepository) ListByUser(
 	if statusFilter != "" {
 		rows, queryErr = r.db.QueryContext(
 			ctx,
-			`SELECT id, user_id, source_code, language, problem_id, status,
-				        compile_status, analysis_result, error_summary, model_version,
-				        current_label, label_source, label_updated_at, model_predictions_json,
-				        owen_label, owen_result_json, created_at
+			`SELECT `+submissionSelectColumns+`
 			 FROM submissions
 			 WHERE user_id = ? AND status = ?
 			 ORDER BY created_at DESC, id DESC
@@ -523,10 +595,7 @@ func (r *SubmissionRepository) ListByUser(
 	} else {
 		rows, queryErr = r.db.QueryContext(
 			ctx,
-			`SELECT id, user_id, source_code, language, problem_id, status,
-			        compile_status, analysis_result, error_summary, model_version,
-			        current_label, label_source, label_updated_at, model_predictions_json,
-			        owen_label, owen_result_json, created_at
+			`SELECT `+submissionSelectColumns+`
 			 FROM submissions
 			 WHERE user_id = ?
 			 ORDER BY created_at DESC, id DESC
@@ -557,10 +626,7 @@ func (r *SubmissionRepository) ListByUser(
 func (r *SubmissionRepository) GetByIDForUser(ctx context.Context, submissionID, userID int64) (models.Submission, error) {
 	sub, err := scanSubmissionRow(r.db.QueryRowContext(
 		ctx,
-		`SELECT id, user_id, source_code, language, problem_id, status,
-		        compile_status, analysis_result, error_summary, model_version,
-		        current_label, label_source, label_updated_at, model_predictions_json,
-		        owen_label, owen_result_json, created_at
+		`SELECT `+submissionSelectColumns+`
 		 FROM submissions
 		 WHERE id = ? AND user_id = ?`,
 		submissionID, userID,
@@ -605,7 +671,7 @@ func isUniqueConstraintErr(err error) bool {
 
 func scanSubmissionRow(s rowScanner) (models.Submission, error) {
 	var sub models.Submission
-	var compileStatus, analysisResult, errorSummary, modelVersion, labelUpdatedAt sql.NullString
+	var compileStatus, analysisResult, errorSummary, modelVersion, labelUpdatedAt, owenUpdatedAt sql.NullString
 	var modelPredictionsJSON, owenResultJSON string
 
 	err := s.Scan(
@@ -619,11 +685,21 @@ func scanSubmissionRow(s rowScanner) (models.Submission, error) {
 		&analysisResult,
 		&errorSummary,
 		&modelVersion,
+		&sub.ExecutionVerdict,
+		&sub.ASTNNLabel,
+		&sub.CodeBERTLabel,
+		&sub.ClassifierLabel,
+		&sub.ConsensusLabel,
+		&sub.ConsensusStatus,
+		&sub.FinalLabel,
+		&sub.FinalLabelSource,
 		&sub.CurrentLabel,
 		&sub.LabelSource,
 		&labelUpdatedAt,
 		&modelPredictionsJSON,
 		&sub.OwenLabel,
+		&sub.OwenStatus,
+		&owenUpdatedAt,
 		&owenResultJSON,
 		&sub.CreatedAt,
 	)
@@ -650,6 +726,10 @@ func scanSubmissionRow(s rowScanner) (models.Submission, error) {
 	if labelUpdatedAt.Valid {
 		v := labelUpdatedAt.String
 		sub.LabelUpdatedAt = &v
+	}
+	if owenUpdatedAt.Valid {
+		v := owenUpdatedAt.String
+		sub.OwenUpdatedAt = &v
 	}
 	sub.ModelPredictions = json.RawMessage(modelPredictionsJSON)
 	sub.OwenResult = json.RawMessage(owenResultJSON)
