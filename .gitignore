@@ -35,6 +35,9 @@ Dataset/*
 !Dataset/Project_CodeNet/
 Dataset/Project_CodeNet/*
 !Dataset/Project_CodeNet/README.md
+!Dataset/README.md
+Dataset\codenet_verdicts_smoke.csv
+Dataset\codenet_verdicts.csv
 
 # Generated datasets and model artifacts
 artifacts/*
@@ -62,3 +65,4 @@ backend/loadtest_run/
 /docs/
 /reports/
 /report_research/
+/REPORT_DATA/

@@ -2,13 +2,18 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gc
 import json
 import sys
 from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator, Sequence
 
 import joblib
+import numpy as np
+import scipy.sparse as sp
+from sklearn.feature_extraction.text import HashingVectorizer
+from sklearn.linear_model import SGDClassifier
 from sklearn.metrics import (
     accuracy_score,
     classification_report,
@@ -17,6 +22,9 @@ from sklearn.metrics import (
     precision_score,
     recall_score,
 )
+from sklearn.pipeline import FeatureUnion, Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.utils.class_weight import compute_class_weight
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 for stream in (sys.stdout, sys.stderr):
@@ -25,14 +33,17 @@ for stream in (sys.stdout, sys.stderr):
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from app.services.classifier import build_classifier_pipeline
+from app.services.classifier import CppStaticMetricsExtractor, build_classifier_pipeline
+from app.services.code_preprocessing import CPP_TOKEN_PATTERN, extract_cpp_static_features
 from scripts.codenet_dataset import (
+    DiskBackedCodeNetDataset,
     VALID_BALANCE_STRATEGIES,
     VALID_EVAL_MODES,
     balance_train_indices,
     compute_label_distribution,
     format_model_text,
     load_examples as load_dataset_examples,
+    prepare_dataset_cache,
     resolve_label_config_name,
     split_dataset_indices,
     summarize_split,
@@ -79,6 +90,26 @@ def load_examples(
     return examples
 
 
+class LazyTextSequence(Sequence[str]):
+    """Re-iterable lazy sequence that streams formatted texts from DiskBackedCodeNetDataset."""
+
+    def __init__(self, disk_dataset: DiskBackedCodeNetDataset, indices: Sequence[int]) -> None:
+        self.disk_dataset = disk_dataset
+        self.indices = list(indices)
+
+    def __len__(self) -> int:
+        return len(self.indices)
+
+    def __iter__(self) -> Iterator[str]:
+        for idx in self.indices:
+            yield self.disk_dataset.get_formatted_text(idx)
+
+    def __getitem__(self, item: int | slice) -> Any:
+        if isinstance(item, slice):
+            return [self.disk_dataset.get_formatted_text(i) for i in self.indices[item]]
+        return self.disk_dataset.get_formatted_text(self.indices[item])
+
+
 def _to_text(sample: dict[str, str]) -> str:
     return format_model_text(
         sample["code"],
@@ -119,23 +150,78 @@ def main() -> None:
         action="store_true",
         help="Include ultra-rare verdicts (MLE, Presentation Error, Output Limit Exceeded) in legacy mode",
     )
+    parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=None,
+        help="Optional directory for shared disk-backed dataset cache",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-train even if metrics.json and model.joblib already exist",
+    )
+    parser.add_argument(
+        "--chunk-size",
+        type=int,
+        default=50000,
+        help="Number of samples per chunk for streaming partial_fit training (default: 50000)",
+    )
+    parser.add_argument(
+        "--epochs",
+        type=int,
+        default=2,
+        help="Number of passes over chunks for SGDClassifier partial_fit (default: 2)",
+    )
     args = parser.parse_args()
     if not args.dataset.is_file() and not args.dataset.is_dir():
         parser.error(f"Dataset not found: {args.dataset}")
+    if args.chunk_size < 1:
+        parser.error("--chunk-size must be positive")
+
+    model_path = args.output_dir / "model.joblib"
+    report_path = args.output_dir / "metrics.json"
+    if not args.force and model_path.is_file() and report_path.is_file():
+        print(f"Classifier | skipping (already completed): {report_path}", flush=True)
+        return
 
     resolved_config = resolve_label_config_name(args.label_config)
-    examples = load_examples(
-        args.dataset,
-        args.folder_fraction,
-        args.folder_batch_size,
-        args.io_workers,
-        args.max_per_label,
-        include_rare_labels=args.include_rare_labels,
-        label_config=resolved_config,
-    )
+    use_disk_cache = args.cache_dir is not None or args.dataset.is_dir()
+    disk_dataset: DiskBackedCodeNetDataset | None = None
+    examples: list[dict[str, Any]]
+
+    if use_disk_cache:
+        cache_dir = args.cache_dir or (args.output_dir.parent / "dataset_cache")
+        disk_dataset = prepare_dataset_cache(
+            args.dataset,
+            cache_dir,
+            max_per_label=args.max_per_label,
+            folder_fraction=args.folder_fraction,
+            folder_batch_size=args.folder_batch_size,
+            seed=args.seed,
+            io_workers=args.io_workers,
+            include_rare_labels=args.include_rare_labels,
+            label_config=resolved_config,
+            load_hashes=(args.eval_mode == "known_problem"),
+        )
+        examples = disk_dataset.meta_records
+    else:
+        examples = load_examples(
+            args.dataset,
+            args.folder_fraction,
+            args.folder_batch_size,
+            args.io_workers,
+            args.max_per_label,
+            include_rare_labels=args.include_rare_labels,
+            label_config=resolved_config,
+            load_hashes=(args.eval_mode == "known_problem"),
+        )
+
     counts = Counter(sample["label"] for sample in examples)
-    if len(counts) < 2 or min(counts.values(), default=0) < 3:
-        parser.error("Dataset needs at least 2 labels and at least 3 samples per label.")
+    if len(counts) < 2 or min(counts.values(), default=0) < 2:
+        if disk_dataset is not None:
+            disk_dataset.close()
+        parser.error("Dataset cần ít nhất 2 nhãn và mỗi nhãn có ít nhất 2 mẫu.")
 
     raw_train_idx, val_idx, test_idx, split_name = split_dataset_indices(
         examples,
@@ -151,31 +237,154 @@ def main() -> None:
     dist_after = compute_label_distribution(train_idx, examples)
     split_summary = summarize_split(examples, raw_train_idx, val_idx, test_idx, split_name)
 
-    train_x = [_to_text(examples[i]) for i in train_idx]
-    train_y = [examples[i]["label"] for i in train_idx]
-    val_x = [_to_text(examples[i]) for i in val_idx]
-    val_y = [examples[i]["label"] for i in val_idx]
-    test_x = [_to_text(examples[i]) for i in test_idx]
-    test_y = [examples[i]["label"] for i in test_idx]
+    label_order = sorted(counts)
+    chunk_size = max(1, int(args.chunk_size))
+    use_chunked = disk_dataset is not None or len(train_idx) > chunk_size
 
     print(
-        f"===== Model: Token TF-IDF (1,3) + Static C++ Metrics + Logistic Regression =====\n"
+        f"===== Model: Token Hashing/TF-IDF + Static C++ Metrics + Logistic Regression (Chunked={use_chunked}) =====\n"
         f"Config={resolved_config or 'legacy'} | Eval={args.eval_mode} ({split_name}) | "
-        f"Balance={args.balance_strategy} | train={len(train_x)} (from {len(raw_train_idx)}) | "
-        f"val={len(val_x)} | test={len(test_x)} | {len(counts)} labels",
+        f"Balance={args.balance_strategy} | train={len(train_idx)} (from {len(raw_train_idx)}) | "
+        f"val={len(val_idx)} | test={len(test_idx)} | {len(counts)} labels | chunk_size={chunk_size}",
         flush=True,
     )
-    class_weight = "balanced" if args.balance_strategy == "class_weight" else None
-    model = build_classifier_pipeline(class_weight=class_weight)
-    model.fit(train_x, train_y)
 
-    val_preds = model.predict(val_x)
-    val_acc = accuracy_score(val_y, val_preds)
-    val_f1 = f1_score(val_y, val_preds, average="macro", zero_division=0)
-    print(f"Classifier | val_accuracy={val_acc:.4f} | val_macro_f1={val_f1:.4f}", flush=True)
+    if use_chunked:
+        vectorizer = HashingVectorizer(
+            token_pattern=CPP_TOKEN_PATTERN,
+            ngram_range=(1, 3),
+            n_features=65536,
+            lowercase=False,
+            alternate_sign=False,
+            norm="l2",
+        )
+        scaler = StandardScaler()
 
-    predictions = model.predict(test_x)
-    label_order = sorted(counts)
+        def _get_chunk_texts(idxs: list[int]) -> list[str]:
+            if disk_dataset is not None:
+                return [disk_dataset.get_formatted_text(i) for i in idxs]
+            return [_to_text(examples[i]) for i in idxs]
+
+        def _get_chunk_static(idxs: list[int]) -> np.ndarray:
+            if disk_dataset is not None:
+                return np.asarray(disk_dataset.static_features[idxs], dtype=np.float64)
+            return np.asarray(
+                [extract_cpp_static_features(examples[i]["code"]) for i in idxs],
+                dtype=np.float64,
+            )
+
+        # Pass 1: fit StandardScaler on static features chunk-by-chunk
+        for start in range(0, len(train_idx), chunk_size):
+            c_idx = train_idx[start : start + chunk_size]
+            c_static = _get_chunk_static(c_idx)
+            scaler.partial_fit(c_static)
+            del c_static
+            gc.collect()
+
+        class_weight_map: dict[str, float] | None = None
+        if args.balance_strategy == "class_weight":
+            train_y_all = np.array([examples[i]["label"] for i in train_idx])
+            cw = compute_class_weight("balanced", classes=np.array(label_order), y=train_y_all)
+            class_weight_map = dict(zip(label_order, cw.tolist()))
+            del train_y_all
+            gc.collect()
+
+        clf = SGDClassifier(
+            loss="log_loss",
+            alpha=1e-5,
+            max_iter=1,
+            tol=None,
+            random_state=args.seed,
+        )
+        total_chunks = max(1, (len(train_idx) + chunk_size - 1) // chunk_size)
+        for epoch_idx in range(1, max(1, args.epochs) + 1):
+            for chunk_num, start in enumerate(range(0, len(train_idx), chunk_size), start=1):
+                c_idx = train_idx[start : start + chunk_size]
+                c_texts = _get_chunk_texts(c_idx)
+                c_tfidf = vectorizer.transform(c_texts)
+                c_static = scaler.transform(_get_chunk_static(c_idx))
+                X_chunk = sp.hstack([c_tfidf, sp.csr_matrix(c_static)], format="csr")
+                y_chunk = [examples[i]["label"] for i in c_idx]
+                sw_chunk = (
+                    np.array([class_weight_map[lbl] for lbl in y_chunk], dtype=np.float64)
+                    if class_weight_map is not None
+                    else None
+                )
+                clf.partial_fit(X_chunk, y_chunk, classes=label_order, sample_weight=sw_chunk)
+                del c_texts, c_tfidf, c_static, X_chunk, y_chunk, sw_chunk
+                gc.collect()
+                if chunk_num % max(1, total_chunks // 10) == 0 or chunk_num == total_chunks:
+                    print(
+                        f"Classifier | epoch {epoch_idx}/{max(1, args.epochs)} | "
+                        f"chunk {chunk_num}/{total_chunks}",
+                        flush=True,
+                    )
+
+        def _predict_chunked(idxs: list[int]) -> list[str]:
+            preds: list[str] = []
+            for start in range(0, len(idxs), chunk_size):
+                c_idx = idxs[start : start + chunk_size]
+                c_texts = _get_chunk_texts(c_idx)
+                c_tfidf = vectorizer.transform(c_texts)
+                c_static = scaler.transform(_get_chunk_static(c_idx))
+                X_chunk = sp.hstack([c_tfidf, sp.csr_matrix(c_static)], format="csr")
+                preds.extend(clf.predict(X_chunk).tolist())
+                del c_texts, c_tfidf, c_static, X_chunk
+                gc.collect()
+            return preds
+
+        val_y = [examples[i]["label"] for i in val_idx]
+        val_preds = _predict_chunked(val_idx)
+        val_acc = accuracy_score(val_y, val_preds)
+        val_f1 = f1_score(val_y, val_preds, average="macro", zero_division=0)
+        print(f"Classifier | val_accuracy={val_acc:.4f} | val_macro_f1={val_f1:.4f}", flush=True)
+
+        test_y = [examples[i]["label"] for i in test_idx]
+        predictions = _predict_chunked(test_idx)
+
+        model = Pipeline(
+            [
+                (
+                    "features",
+                    FeatureUnion(
+                        [
+                            ("tfidf", vectorizer),
+                            (
+                                "static_metrics",
+                                Pipeline(
+                                    [
+                                        ("extract", CppStaticMetricsExtractor()),
+                                        ("scale", scaler),
+                                    ]
+                                ),
+                            ),
+                        ]
+                    ),
+                ),
+                ("classifier", clf),
+            ]
+        )
+    else:
+        train_x = [_to_text(examples[i]) for i in train_idx]
+        val_x = [_to_text(examples[i]) for i in val_idx]
+        test_x = [_to_text(examples[i]) for i in test_idx]
+        train_y = [examples[i]["label"] for i in train_idx]
+        val_y = [examples[i]["label"] for i in val_idx]
+        test_y = [examples[i]["label"] for i in test_idx]
+
+        class_weight = "balanced" if args.balance_strategy == "class_weight" else None
+        model = build_classifier_pipeline(class_weight=class_weight)
+        model.fit(train_x, train_y)
+
+        val_preds = model.predict(val_x)
+        val_acc = accuracy_score(val_y, val_preds)
+        val_f1 = f1_score(val_y, val_preds, average="macro", zero_division=0)
+        print(f"Classifier | val_accuracy={val_acc:.4f} | val_macro_f1={val_f1:.4f}", flush=True)
+
+        predictions = model.predict(test_x)
+        del train_x, val_x, test_x
+        gc.collect()
+
     cm = confusion_matrix(test_y, predictions, labels=label_order)
     cls_report_text = classification_report(
         test_y, predictions, labels=label_order, digits=4, zero_division=0
@@ -204,10 +413,10 @@ def main() -> None:
         "eval_mode": args.eval_mode,
         "balance_strategy": args.balance_strategy,
         "sample_count": len(examples),
-        "train_count": len(train_x),
+        "train_count": len(train_idx),
         "raw_train_count": len(raw_train_idx),
-        "val_count": len(val_x),
-        "test_count": len(test_x),
+        "val_count": len(val_idx),
+        "test_count": len(test_idx),
         "split": split_name,
         "split_summary": split_summary,
         "distribution_before_sampling": dist_before,
@@ -224,12 +433,14 @@ def main() -> None:
     }
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    model_path = args.output_dir / "model.joblib"
-    report_path = args.output_dir / "metrics.json"
     joblib.dump(model, model_path)
     report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(f"Saved model: {model_path}", flush=True)
     print(f"Saved metrics: {report_path}", flush=True)
+    if disk_dataset is not None:
+        disk_dataset.close()
+    del model
+    gc.collect()
 
 
 if __name__ == "__main__":

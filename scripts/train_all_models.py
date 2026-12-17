@@ -1,17 +1,22 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 
-
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 for stream in (sys.stdout, sys.stderr):
     if hasattr(stream, "reconfigure"):
         stream.reconfigure(encoding="utf-8", errors="replace")
+
+from scripts.codenet_dataset import prepare_dataset_cache, resolve_label_config_name
 MODELS = [
     ("TF-IDF + Logistic Regression", "train_classifier.py"),
     ("CodeBERT", "train_codebert.py"),
@@ -29,7 +34,18 @@ ML_DEPENDENCIES = {
     "transformers": "transformers",
     "tree-sitter": "tree_sitter",
     "tree-sitter-cpp": "tree_sitter_cpp",
+    "pyarrow": "pyarrow",
+    "pandas": "pandas",
 }
+
+
+def _cleanup_resources(device_name: str) -> None:
+    gc.collect()
+    if device_name == "cuda":
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
 
 def missing_ml_dependencies() -> list[str]:
@@ -106,10 +122,50 @@ def main() -> int:
     parser.add_argument("--test-size", type=float, default=0.15)
     parser.add_argument("--use-static-features", action="store_true")
     parser.add_argument("--pooling", choices=["mean", "cls"], default="mean")
+    parser.add_argument(
+        "--include-rare-labels",
+        action="store_true",
+        help="Include ultra-rare verdicts (MLE, Presentation Error, Output Limit Exceeded) in legacy mode",
+    )
+    parser.add_argument(
+        "--grad-accum-steps",
+        type=int,
+        default=4,
+        help="Gradient accumulation steps for CodeBERT (default: 4 to fit limited VRAM)",
+    )
+    parser.add_argument(
+        "--gradient-checkpointing",
+        action="store_true",
+        help="Enable gradient checkpointing for CodeBERT to further reduce VRAM usage",
+    )
+    parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=None,
+        help="Shared disk-backed dataset cache directory (default: <output-dir>/dataset_cache)",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Rebuild cache and retrain all models even if outputs already exist",
+    )
+    parser.add_argument(
+        "--no-resume",
+        action="store_true",
+        help="Do not skip completed models or resume from epoch checkpoints",
+    )
+    parser.add_argument(
+        "--chunk-size",
+        type=int,
+        default=50000,
+        help="Number of samples per chunk for streaming/chunked training across all models (default: 50000)",
+    )
     args = parser.parse_args()
-    args.dataset = args.dataset or default_dataset()
-    args.dataset = args.dataset.resolve()
+    if args.chunk_size < 1:
+        parser.error("--chunk-size must be positive")
+    args.dataset = (args.dataset or default_dataset()).resolve()
     args.output_dir = args.output_dir.resolve()
+    cache_dir = (args.cache_dir or (args.output_dir / "dataset_cache")).resolve()
     if not args.dataset.is_file() and not args.dataset.is_dir():
         parser.error(
             f"Không tìm thấy {args.dataset}; chạy trước "
@@ -132,15 +188,44 @@ def main() -> int:
             "trên local hãy cài PyTorch bản CUDA."
         )
     if args.device == "cuda":
-        print(f"GPU: {torch.cuda.get_device_name(0)}", flush=True)
+        props = torch.cuda.get_device_properties(0)
+        vram_gb = props.total_memory / (1024 ** 3)
+        print(f"GPU: {props.name} ({vram_gb:.1f} GB VRAM)", flush=True)
     print(f"Dataset: {args.dataset}", flush=True)
+    print(f"Cache: {cache_dir}", flush=True)
     print(f"Output: {args.output_dir}", flush=True)
 
+    resolved_config = resolve_label_config_name(args.label_config)
+    disk_dataset = prepare_dataset_cache(
+        args.dataset,
+        cache_dir,
+        max_per_label=args.max_per_label,
+        folder_fraction=args.folder_fraction,
+        folder_batch_size=args.folder_batch_size,
+        io_workers=args.io_workers,
+        include_rare_labels=args.include_rare_labels,
+        label_config=resolved_config,
+        force=args.force,
+    )
+    label_counts = disk_dataset.manifest.get("label_counts", {})
+    disk_dataset.close()
+    del disk_dataset
+    _cleanup_resources(args.device)
+
+    if len(label_counts) < 2 or min(label_counts.values(), default=0) < 2:
+        parser.error(
+            f"Dataset cần ít nhất 2 nhãn và mỗi nhãn có ít nhất 2 mẫu. "
+            f"Hiện có: {label_counts}"
+        )
+
+    args.output_dir.mkdir(parents=True, exist_ok=True)
     common_args = [
         "--dataset",
         str(args.dataset),
         "--output-dir",
         str(args.output_dir),
+        "--cache-dir",
+        str(cache_dir),
         "--eval-mode",
         args.eval_mode,
         "--balance-strategy",
@@ -149,9 +234,15 @@ def main() -> int:
         str(args.val_size),
         "--test-size",
         str(args.test_size),
+        "--chunk-size",
+        str(args.chunk_size),
     ]
     if args.label_config:
         common_args.extend(["--label-config", args.label_config])
+    if args.include_rare_labels:
+        common_args.append("--include-rare-labels")
+    if args.force:
+        common_args.append("--force")
     if args.dataset.is_dir():
         common_args.extend(
             [
@@ -171,12 +262,36 @@ def main() -> int:
         "--batch-size",
         str(args.batch_size),
     ]
-    codebert_args = [*neural_args, "--max-length", str(args.max_length)]
+    if args.no_resume:
+        neural_args.append("--no-resume")
+    codebert_args = [
+        *neural_args,
+        "--max-length",
+        str(args.max_length),
+        "--grad-accum-steps",
+        str(max(1, args.grad_accum_steps)),
+    ]
+    if args.gradient_checkpointing:
+        codebert_args.append("--gradient-checkpointing")
     if args.device:
         neural_args.extend(["--device", args.device])
         codebert_args.extend(["--device", args.device])
 
+    sub_env = os.environ.copy()
+    sub_env["PYTHONUTF8"] = "1"
+    sub_env["PYTHONIOENCODING"] = "utf-8"
+
+    model_keys = {"train_classifier.py": "classifier", "train_codebert.py": "codebert", "train_astnn.py": "astnn"}
     for index, (model_name, script_name) in enumerate(MODELS, start=1):
+        model_key = model_keys[script_name]
+        metrics_file = args.output_dir / model_key / "metrics.json"
+        if not args.force and not args.no_resume and metrics_file.is_file():
+            print(
+                f"\n{'=' * 16} MODEL {index}/{len(MODELS)}: {model_name} (SKIPPED - already done) {'=' * 16}",
+                flush=True,
+            )
+            continue
+
         print(
             f"\n{'=' * 16} MODEL {index}/{len(MODELS)}: {model_name} {'=' * 16}",
             flush=True,
@@ -193,11 +308,12 @@ def main() -> int:
             if args.use_static_features:
                 model_args.append("--use-static-features")
         command = [sys.executable, str(PROJECT_ROOT / "scripts" / script_name), *model_args]
-        result = subprocess.run(command, cwd=PROJECT_ROOT, check=False)
+        result = subprocess.run(command, cwd=PROJECT_ROOT, env=sub_env, check=False)
+        _cleanup_resources(args.device)
         if result.returncode:
             print(
                 f"\nStopped at model {index}/{len(MODELS)} ({model_name}); "
-                f"exit code={result.returncode}. Earlier models were saved.",
+                f"exit code={result.returncode}. Earlier models and checkpoints were saved.",
                 file=sys.stderr,
                 flush=True,
             )

@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import csv
+import gc
 import hashlib
 import json
 import logging
 import math
+import os
 import random
 import re
+import shutil
+import subprocess
 import sys
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -14,15 +18,20 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pandas as pd
 from sklearn.model_selection import GroupShuffleSplit, StratifiedGroupKFold, train_test_split
 
+from app.config import CODE_NET_METADATA, PROBLEM_DESCRIPTIONS
 from app.services.code_preprocessing import (
     CPP_TOKEN_PATTERN,
+    STATIC_FEATURE_NAMES,
     clean_cpp_code,
     is_corrupted_code,
+    safe_extract_static_features,
     strip_cpp_boilerplate,
     summarize_problem_context,
 )
+from app.services.problem_constraints import load_problem_metadata_map, resolve_problem_context
 
 LOGGER = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -293,6 +302,141 @@ def format_model_text(
             parts.extend((f"<{name}>", value.strip(), f"</{name}>"))
     parts.extend(("<CODE>", cleaned_code, "</CODE>"))
     return "\n".join(parts)
+
+
+def _find_rar_extractor() -> tuple[str, str] | None:
+    """Locate an available RAR archive extractor (UnRAR, 7-Zip, or bsdtar) on Windows or Linux/WSL."""
+    candidates: list[tuple[str, str | None]] = [
+        ("unrar", shutil.which("unrar")),
+        ("unrar", shutil.which("UnRAR")),
+        ("unrar", r"C:\Program Files\WinRAR\UnRAR.exe"),
+        ("unrar", r"C:\Program Files (x86)\WinRAR\UnRAR.exe"),
+        ("7z", shutil.which("7z")),
+        ("7z", r"C:\Program Files\7-Zip\7z.exe"),
+        ("7z", r"C:\Program Files (x86)\7-Zip\7z.exe"),
+        ("tar", shutil.which("bsdtar")),
+        ("tar", shutil.which("tar")),
+    ]
+    for kind, exe in candidates:
+        if exe and Path(exe).is_file():
+            return kind, exe
+    return None
+
+
+def _list_rar_problem_ids(rar_path: Path, extractor: tuple[str, str]) -> set[str]:
+    """List top-level CodeNet problem IDs (e.g. p00001) inside a .rar archive."""
+    kind, exe = extractor
+    if kind == "unrar":
+        cmd = [exe, "lb", str(rar_path)]
+    elif kind == "7z":
+        cmd = [exe, "l", "-ba", str(rar_path)]
+    else:
+        cmd = [exe, "-tf", str(rar_path)]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except OSError:
+        return set()
+    if proc.returncode not in (0, 1):
+        return set()
+    problem_ids: set[str] = set()
+    for line in proc.stdout.splitlines():
+        match = re.search(r"(?:^|[\\/])(p\d{5})(?:[\\/]|$)", line.strip())
+        if match:
+            problem_ids.add(match.group(1))
+        else:
+            head = line.strip().replace("\\", "/").split("/")[0]
+            if re.fullmatch(r"p\d{5}", head):
+                problem_ids.add(head)
+    return problem_ids
+
+
+def _build_rar_index(data_dir: Path, extractor: tuple[str, str] | None) -> dict[str, Path]:
+    """Map problem_id -> rar_path for all .rar files in data_dir, caching the index on disk."""
+    rar_files = sorted(data_dir.glob("*.rar"))
+    if not rar_files or extractor is None:
+        return {}
+    index_path = data_dir / ".rar_problem_index.json"
+    sig = {p.name: p.stat().st_size for p in rar_files}
+    if index_path.is_file():
+        try:
+            cached = json.loads(index_path.read_text(encoding="utf-8"))
+            if cached.get("signature") == sig:
+                return {
+                    pid: data_dir / fname
+                    for pid, fname in cached.get("problems", {}).items()
+                    if (data_dir / fname).is_file()
+                }
+        except (OSError, ValueError, TypeError):
+            pass
+
+    mapping: dict[str, str] = {}
+    for rar_path in rar_files:
+        for pid in _list_rar_problem_ids(rar_path, extractor):
+            mapping.setdefault(pid, rar_path.name)
+    try:
+        index_path.write_text(
+            json.dumps({"signature": sig, "problems": mapping}, indent=2),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+    return {pid: data_dir / fname for pid, fname in mapping.items()}
+
+
+def _extract_missing_problems_from_rar(
+    problem_ids: list[str],
+    data_dir: Path,
+    rar_index: dict[str, Path],
+    extractor: tuple[str, str] | None,
+) -> int:
+    """Extract missing problem C++ folders from .rar archives into data_dir without overwriting."""
+    if not rar_index or extractor is None:
+        return 0
+    by_rar: dict[Path, list[str]] = defaultdict(list)
+    for pid in problem_ids:
+        cpp_dir = data_dir / pid / "C++"
+        if cpp_dir.is_dir():
+            continue
+        rar_path = rar_index.get(pid)
+        if rar_path is not None and rar_path.is_file():
+            by_rar[rar_path].append(pid)
+
+    if not by_rar:
+        return 0
+
+    kind, exe = extractor
+    extracted = 0
+    for rar_path, pids in by_rar.items():
+        # Chunk patterns to avoid Windows command-line length limits
+        for start in range(0, len(pids), 40):
+            chunk = pids[start : start + 40]
+            if kind == "unrar":
+                patterns = [f"{pid}\\C++\\*" for pid in chunk]
+                cmd = [exe, "x", "-y", "-o-", str(rar_path), *patterns, str(data_dir) + os.sep]
+            elif kind == "7z":
+                patterns = [f"{pid}/C++/*" for pid in chunk]
+                cmd = [exe, "x", "-aos", f"-o{data_dir}", str(rar_path), *patterns]
+            else:
+                patterns = [f"{pid}/C++/*" for pid in chunk]
+                cmd = [exe, "-xf", str(rar_path), "-k", "-C", str(data_dir), *patterns]
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            if proc.returncode == 0:
+                extracted += len(chunk)
+    return extracted
 
 
 def _read_text(path: Path) -> str:
@@ -780,3 +924,522 @@ def balance_train_indices(
 
     rng.shuffle(balanced)
     return balanced
+
+
+def _digest_key(problem_id: str, norm_hash: str) -> bytes:
+    """Compact 16-byte key for (problem_id, normalized_hash) deduplication."""
+    return hashlib.blake2b(f"{problem_id}\x00{norm_hash}".encode("utf-8"), digest_size=16).digest()
+
+
+class _MetaRecordView:
+    """Memory-efficient sequence view over DiskBackedCodeNetDataset metadata (0 extra dict RAM)."""
+
+    def __init__(
+        self,
+        labels: list[str],
+        problem_ids: list[str],
+        normalized_hashes: list[str] | None = None,
+    ) -> None:
+        self._labels = labels
+        self._problem_ids = problem_ids
+        self._normalized_hashes = normalized_hashes
+
+    def __len__(self) -> int:
+        return len(self._labels)
+
+    def __getitem__(self, idx: int) -> dict[str, str]:
+        return {
+            "label": self._labels[idx],
+            "problem_id": self._problem_ids[idx],
+            "normalized_hash": self._normalized_hashes[idx] if self._normalized_hashes is not None else "",
+        }
+
+
+class DiskBackedCodeNetDataset:
+    """
+    Disk-backed dataset cache for large (~8GB+) CodeNet datasets.
+    Stores metadata in Parquet, problem contexts in JSON, static features in mmap .npy,
+    and cleaned code samples in JSONL + int64 byte-offset index for O(1) random access.
+    """
+
+    def __init__(self, cache_dir: Path, *, load_hashes: bool = False) -> None:
+        self.cache_dir = Path(cache_dir)
+        self.manifest_path = self.cache_dir / "manifest.json"
+        self.samples_path = self.cache_dir / "samples.jsonl"
+        self.offsets_path = self.cache_dir / "offsets.npy"
+        self.meta_path = self.cache_dir / "meta.parquet"
+        self.contexts_path = self.cache_dir / "problem_contexts.json"
+        self.static_path = self.cache_dir / "static_features.npy"
+
+        if not self.manifest_path.is_file():
+            raise FileNotFoundError(f"Dataset cache manifest not found: {self.manifest_path}")
+
+        self.manifest: dict[str, Any] = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        self.offsets: np.ndarray = np.load(self.offsets_path, mmap_mode="r")
+        cols = ["label", "problem_id", "normalized_hash"] if load_hashes else ["label", "problem_id"]
+        meta_df = pd.read_parquet(self.meta_path, columns=cols)
+        self.labels: list[str] = [sys.intern(str(x)) for x in meta_df["label"].tolist()]
+        self.problem_ids: list[str] = [sys.intern(str(x)) for x in meta_df["problem_id"].tolist()]
+        self.normalized_hashes: list[str] | None = (
+            meta_df["normalized_hash"].astype(str).tolist() if load_hashes else None
+        )
+        del meta_df
+        gc.collect()
+        self.meta_records: Any = _MetaRecordView(self.labels, self.problem_ids, self.normalized_hashes)
+        self.problem_contexts: dict[str, dict[str, Any]] = (
+            json.loads(self.contexts_path.read_text(encoding="utf-8"))
+            if self.contexts_path.is_file()
+            else {}
+        )
+        self._context_headers: dict[str, str] = {}
+        for pid, ctx in self.problem_contexts.items():
+            desc, s_in, s_out = summarize_problem_context(
+                ctx.get("description", ""),
+                ctx.get("sample_input", ""),
+                ctx.get("sample_output", ""),
+            )
+            parts: list[str] = []
+            for name, value in (("PROBLEM", desc), ("SAMPLE_INPUT", s_in), ("SAMPLE_OUTPUT", s_out)):
+                if value and value.strip():
+                    parts.extend((f"<{name}>", value.strip(), f"</{name}>"))
+            self._context_headers[pid] = "\n".join(parts)
+        self._samples_size: int = self.samples_path.stat().st_size if self.samples_path.is_file() else 0
+        self._static_mmap: np.ndarray | None = None
+        self._fh: Any = None
+
+    def __len__(self) -> int:
+        return len(self.labels)
+
+    @property
+    def static_features(self) -> np.ndarray:
+        if self._static_mmap is None:
+            self._static_mmap = np.load(self.static_path, mmap_mode="r")
+        return self._static_mmap
+
+    def _get_fh(self) -> Any:
+        if self._fh is None or self._fh.closed:
+            self._fh = self.samples_path.open("rb")
+        return self._fh
+
+    def close(self) -> None:
+        if self._fh is not None and not self._fh.closed:
+            self._fh.close()
+        self._fh = None
+
+    def get_sample(self, idx: int, *, include_context: bool = True) -> dict[str, Any]:
+        fh = self._get_fh()
+        fh.seek(int(self.offsets[idx]))
+        line = fh.readline()
+        rec = json.loads(line.decode("utf-8", errors="replace"))
+        if include_context:
+            pid = rec.get("problem_id") or ""
+            ctx = self.problem_contexts.get(pid)
+            if ctx:
+                rec["problem_description"] = ctx.get("description", "")
+                rec["sample_input"] = ctx.get("sample_input", "")
+                rec["sample_output"] = ctx.get("sample_output", "")
+                if rec.get("time_limit_ms") is None:
+                    rec["time_limit_ms"] = ctx.get("time_limit_ms")
+                if rec.get("memory_limit_kb") is None:
+                    rec["memory_limit_kb"] = ctx.get("memory_limit_kb")
+        return rec
+
+    def get_code(self, idx: int) -> str:
+        return str(self.get_sample(idx, include_context=False).get("code") or "")
+
+    def get_approx_byte_length(self, idx: int) -> int:
+        start = int(self.offsets[idx])
+        end = int(self.offsets[idx + 1]) if idx + 1 < len(self.offsets) else self._samples_size
+        return max(0, end - start)
+
+    def get_formatted_text(self, idx: int, *, strip_boilerplate: bool = False) -> str:
+        rec = self.get_sample(idx, include_context=False)
+        code = rec.get("code") or ""
+        if strip_boilerplate:
+            cleaned_code = strip_cpp_boilerplate(code) or code.strip()
+        else:
+            cleaned_code = code.strip()
+        parts: list[str] = []
+        comp_msg = (rec.get("compiler_message") or "").strip()
+        if comp_msg:
+            parts.extend(("<COMPILER_MESSAGE>", comp_msg, "</COMPILER_MESSAGE>"))
+        header = self._context_headers.get(rec.get("problem_id") or "", "")
+        if header:
+            parts.append(header)
+        parts.extend(("<CODE>", cleaned_code, "</CODE>"))
+        return "\n".join(parts)
+
+
+def _cache_signature(
+    dataset_path: Path,
+    *,
+    label_config: str | None,
+    include_rare_labels: bool,
+    folder_fraction: float,
+    max_per_label: int,
+) -> dict[str, Any]:
+    return {
+        "version": 1,
+        "dataset_path": str(dataset_path.resolve()),
+        "label_config": label_config or "legacy",
+        "include_rare_labels": bool(include_rare_labels),
+        "folder_fraction": float(folder_fraction),
+        "max_per_label": int(max_per_label),
+    }
+
+
+def is_valid_dataset_cache(
+    cache_dir: Path,
+    dataset_path: Path,
+    *,
+    label_config: str | None = None,
+    include_rare_labels: bool = False,
+    folder_fraction: float = 1.0,
+    max_per_label: int = 0,
+) -> bool:
+    manifest_path = cache_dir / "manifest.json"
+    required = (
+        manifest_path,
+        cache_dir / "samples.jsonl",
+        cache_dir / "offsets.npy",
+        cache_dir / "meta.parquet",
+        cache_dir / "static_features.npy",
+    )
+    if not all(p.is_file() for p in required):
+        return False
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        expected = _cache_signature(
+            dataset_path,
+            label_config=label_config,
+            include_rare_labels=include_rare_labels,
+            folder_fraction=folder_fraction,
+            max_per_label=max_per_label,
+        )
+        return all(manifest.get(k) == v for k, v in expected.items())
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def prepare_dataset_cache(
+    dataset_path: Path,
+    cache_dir: Path,
+    *,
+    max_per_label: int = 0,
+    folder_fraction: float = 1.0,
+    folder_batch_size: int = 50,
+    seed: int = 42,
+    io_workers: int = 8,
+    include_rare_labels: bool = False,
+    label_config: str | None = None,
+    force: bool = False,
+    load_hashes: bool = False,
+) -> DiskBackedCodeNetDataset:
+    """
+    Build (or reuse) a disk-backed dataset cache from a Project_CodeNet directory
+    (including .rar archives in data/) or a CSV file, using bounded RAM.
+    """
+    resolved_config = resolve_label_config_name(label_config)
+    cache_dir = Path(cache_dir)
+    if not force and is_valid_dataset_cache(
+        cache_dir,
+        dataset_path,
+        label_config=resolved_config,
+        include_rare_labels=include_rare_labels,
+        folder_fraction=folder_fraction,
+        max_per_label=max_per_label,
+    ):
+        print(f"Cache hit | reusing prepared dataset at {cache_dir}", flush=True)
+        return DiskBackedCodeNetDataset(cache_dir, load_hashes=load_hashes)
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    raw_jsonl_path = cache_dir / "_raw_stage.jsonl"
+    samples_path = cache_dir / "samples.jsonl"
+    offsets_path = cache_dir / "offsets.npy"
+    meta_path = cache_dir / "meta.parquet"
+    contexts_path = cache_dir / "problem_contexts.json"
+    static_path = cache_dir / "static_features.npy"
+    manifest_path = cache_dir / "manifest.json"
+
+    prob_norm_status: dict[bytes, str] = {}
+    contexts: dict[str, dict[str, Any]] = {}
+    raw_status_totals: Counter[str] = Counter()
+    dropped_corrupt_total = 0
+    staged_count = 0
+
+    meta_map: dict[str, dict[str, Any]] = {}
+    if CODE_NET_METADATA.is_dir():
+        meta_map = load_problem_metadata_map(CODE_NET_METADATA)
+
+    def _ensure_context(pid: str, root: Path | None) -> None:
+        if not pid or pid in contexts:
+            return
+        desc = ""
+        s_in = ""
+        s_out = ""
+        tl_ms: int | None = None
+        ml_kb: int | None = None
+        if root is not None:
+            desc, s_in, s_out = _load_problem_context(root, pid)
+        desc_dir = (root / "problem_descriptions") if root is not None else PROBLEM_DESCRIPTIONS
+        r_desc, tl_ms, ml_kb = resolve_problem_context(
+            pid, descriptions_dir=desc_dir, metadata_map=meta_map
+        )
+        if not desc and r_desc:
+            desc = r_desc
+        contexts[pid] = {
+            "description": desc,
+            "sample_input": s_in,
+            "sample_output": s_out,
+            "time_limit_ms": tl_ms,
+            "memory_limit_kb": ml_kb,
+        }
+
+    with raw_jsonl_path.open("wb") as stage_fh:
+        if dataset_path.is_file():
+            rare_values = set(RARE_STATUS_LABELS.values())
+            csv.field_size_limit(min(sys.maxsize, (1 << 31) - 1))
+            with dataset_path.open(encoding="utf-8-sig", newline="") as source:
+                reader = csv.DictReader(source)
+                fieldnames = set(reader.fieldnames or set())
+                if "code" not in fieldnames or not ({"label", "raw_status"} & fieldnames):
+                    raise ValueError("Dataset CSV must include 'code' and ('label' or 'raw_status') columns")
+                for row in reader:
+                    raw_code = row.get("code") or ""
+                    raw_status = (row.get("raw_status") or "").strip()
+                    label = (row.get("label") or "").strip()
+                    effective_raw = raw_status or label
+                    if effective_raw:
+                        raw_status_totals[effective_raw] += 1
+                    if resolved_config is not None:
+                        target_label = map_verdict_label(effective_raw, label_config=resolved_config)
+                        if target_label is None:
+                            dropped_corrupt_total += 1
+                            continue
+                    else:
+                        if not include_rare_labels and label in rare_values:
+                            continue
+                        target_label = label
+                    if is_corrupted_code(raw_code):
+                        dropped_corrupt_total += 1
+                        continue
+                    cleaned = clean_cpp_code(raw_code)
+                    if not cleaned or not target_label:
+                        dropped_corrupt_total += 1
+                        continue
+                    raw_hash, norm_hash = compute_code_hashes(raw_code, cleaned)
+                    pid = (row.get("problem_id") or "").strip()
+                    if pid:
+                        _ensure_context(pid, None)
+                        if pid in contexts:
+                            if not contexts[pid]["description"] and (row.get("problem_description") or "").strip():
+                                contexts[pid]["description"] = (row.get("problem_description") or "").strip()
+                            if not contexts[pid]["sample_input"] and (row.get("sample_input") or "").strip():
+                                contexts[pid]["sample_input"] = (row.get("sample_input") or "").strip()
+                            if not contexts[pid]["sample_output"] and (row.get("sample_output") or "").strip():
+                                contexts[pid]["sample_output"] = (row.get("sample_output") or "").strip()
+                        dkey = _digest_key(pid, norm_hash)
+                        prev = prob_norm_status.get(dkey)
+                        eff_status = raw_status or effective_raw
+                        if prev is None:
+                            prob_norm_status[dkey] = eff_status
+                        elif prev != eff_status:
+                            prob_norm_status[dkey] = ""
+
+                    static_feats = safe_extract_static_features(raw_code, cleaned_code=cleaned)
+                    record = {
+                        "code": cleaned,
+                        "label": target_label,
+                        "raw_status": raw_status or effective_raw,
+                        "compiler_message": (row.get("compiler_message") or "").strip(),
+                        "problem_id": pid,
+                        "submission_id": (row.get("submission_id") or "").strip(),
+                        "raw_hash": raw_hash,
+                        "normalized_hash": norm_hash,
+                        "static_features": static_feats,
+                    }
+                    stage_fh.write((json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
+                    staged_count += 1
+        elif dataset_path.is_dir():
+            metadata_dir = dataset_path / "metadata"
+            data_dir = dataset_path / "data"
+            if not metadata_dir.is_dir() or not data_dir.is_dir():
+                raise ValueError(f"Expected CodeNet folders metadata and data under {dataset_path}")
+
+            if resolved_config is not None:
+                cfg = load_label_configs()
+                allowed_statuses = {
+                    k: v
+                    for k, v in cfg["configs"][resolved_config]["mapping"].items()
+                    if k[0].isupper()
+                }
+            else:
+                allowed_statuses = STATUS_LABELS if include_rare_labels else CORE_STATUS_LABELS
+
+            metadata_files = sorted(metadata_dir.glob("p[0-9][0-9][0-9][0-9][0-9].csv"))
+            if not metadata_files:
+                raise FileNotFoundError(f"No CodeNet metadata CSV files found in {metadata_dir}")
+
+            rng = random.Random(seed)
+            target_folder_count = max(1, round(len(metadata_files) * folder_fraction))
+            selected_indices = sorted(rng.sample(range(len(metadata_files)), target_folder_count))
+            selected_metadata_files = [metadata_files[index] for index in selected_indices]
+
+            extractor = _find_rar_extractor()
+            rar_index = _build_rar_index(data_dir, extractor)
+            if rar_index:
+                print(
+                    f"RAR index | indexed {len(rar_index)} problems from .rar archives in {data_dir}",
+                    flush=True,
+                )
+
+            print(
+                f"Streaming CodeNet | {target_folder_count}/{len(metadata_files)} folders "
+                f"({folder_fraction:.0%}) | batch_size={folder_batch_size}",
+                flush=True,
+            )
+
+            for batch_start in range(0, len(selected_metadata_files), folder_batch_size):
+                metadata_batch = selected_metadata_files[batch_start : batch_start + folder_batch_size]
+                batch_pids = [p.stem for p in metadata_batch]
+                if rar_index:
+                    extracted = _extract_missing_problems_from_rar(batch_pids, data_dir, rar_index, extractor)
+                    if extracted:
+                        print(f"RAR extracted | {extracted} missing problem folders into {data_dir}", flush=True)
+
+                with ThreadPoolExecutor(max_workers=io_workers) as executor:
+                    folder_results = executor.map(
+                        lambda path: _load_metadata_folder(path, data_dir, allowed_statuses),
+                        metadata_batch,
+                    )
+                    for folder_samples, raw_counts, dropped_count in folder_results:
+                        raw_status_totals.update(raw_counts)
+                        dropped_corrupt_total += dropped_count
+                        for sample in folder_samples:
+                            pid = sample["problem_id"]
+                            _ensure_context(pid, dataset_path)
+                            if pid:
+                                dkey = _digest_key(pid, sample["normalized_hash"])
+                                prev = prob_norm_status.get(dkey)
+                                eff_status = sample["raw_status"]
+                                if prev is None:
+                                    prob_norm_status[dkey] = eff_status
+                                elif prev != eff_status:
+                                    prob_norm_status[dkey] = ""
+                            static_feats = safe_extract_static_features(
+                                sample.get("raw_code") or sample["code"],
+                                cleaned_code=sample["code"],
+                            )
+                            record = {
+                                "code": sample["code"],
+                                "label": sample["label"],
+                                "raw_status": sample["raw_status"],
+                                "compiler_message": sample["compiler_message"],
+                                "problem_id": pid,
+                                "submission_id": sample["submission_id"],
+                                "raw_hash": sample["raw_hash"],
+                                "normalized_hash": sample["normalized_hash"],
+                                "static_features": static_feats,
+                            }
+                            stage_fh.write((json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
+                            staged_count += 1
+
+                processed_folder_count = min(batch_start + len(metadata_batch), target_folder_count)
+                print(
+                    f"Data staged | {processed_folder_count}/{target_folder_count} folders | "
+                    f"staged_samples={staged_count}",
+                    flush=True,
+                )
+        else:
+            raise FileNotFoundError(f"Dataset does not exist: {dataset_path}")
+
+    if raw_status_totals:
+        _print_distribution("Raw CodeNet C++ metadata distribution", raw_status_totals)
+    if dropped_corrupt_total:
+        print(f"Filtered out {dropped_corrupt_total} empty/corrupted/excluded samples", flush=True)
+
+    # Pass 2: Streaming deduplication + write final samples.jsonl, offsets.npy, static_features.npy, meta.parquet
+    seen_sub_ids: set[str] = set()
+    seen_raw_hashes: set[str] = set()
+    seen_prob_norm: set[bytes] = set()
+    label_counts: Counter[str] = Counter()
+    offsets: list[int] = []
+    meta_rows: list[tuple[str, str, str, str, str]] = []
+    static_rows: list[list[float]] = []
+
+    dropped_dup = 0
+    with raw_jsonl_path.open("rb") as in_fh, samples_path.open("wb") as out_fh:
+        for raw_line in in_fh:
+            rec = json.loads(raw_line.decode("utf-8", errors="replace"))
+            sid = rec.get("submission_id", "")
+            pid = rec.get("problem_id", "")
+            rh = rec["raw_hash"]
+            nh = rec["normalized_hash"]
+            lbl = rec["label"]
+
+            if sid:
+                if sid in seen_sub_ids:
+                    dropped_dup += 1
+                    continue
+                seen_sub_ids.add(sid)
+            if pid:
+                dkey = _digest_key(pid, nh)
+                if prob_norm_status.get(dkey) == "":
+                    dropped_dup += 1
+                    continue
+                if dkey in seen_prob_norm:
+                    dropped_dup += 1
+                    continue
+                seen_prob_norm.add(dkey)
+            if rh in seen_raw_hashes:
+                dropped_dup += 1
+                continue
+            seen_raw_hashes.add(rh)
+
+            if max_per_label > 0 and label_counts[lbl] >= max_per_label:
+                continue
+
+            static_feats = rec.pop("static_features")
+            offset = out_fh.tell()
+            out_fh.write((json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8"))
+            offsets.append(offset)
+            meta_rows.append((lbl, pid, nh, rh, sid))
+            static_rows.append(static_feats)
+            label_counts[lbl] += 1
+
+    raw_jsonl_path.unlink(missing_ok=True)
+    del prob_norm_status, seen_sub_ids, seen_raw_hashes, seen_prob_norm
+    gc.collect()
+
+    np.save(offsets_path, np.asarray(offsets, dtype=np.int64))
+    np.save(
+        static_path,
+        np.asarray(static_rows, dtype=np.float32)
+        if static_rows
+        else np.empty((0, len(STATIC_FEATURE_NAMES)), dtype=np.float32),
+    )
+    meta_df = pd.DataFrame(
+        meta_rows,
+        columns=["label", "problem_id", "normalized_hash", "raw_hash", "submission_id"],
+    )
+    meta_df.to_parquet(meta_path, index=False)
+    contexts_path.write_text(json.dumps(contexts, ensure_ascii=False), encoding="utf-8")
+
+    manifest = {
+        **_cache_signature(
+            dataset_path,
+            label_config=resolved_config,
+            include_rare_labels=include_rare_labels,
+            folder_fraction=folder_fraction,
+            max_per_label=max_per_label,
+        ),
+        "num_samples": len(meta_rows),
+        "classes": sorted(label_counts),
+        "label_counts": dict(sorted(label_counts.items())),
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    if dropped_dup:
+        print(f"Deduplication | kept={len(meta_rows)} | dropped={dropped_dup}", flush=True)
+    _print_distribution("Prepared cached dataset distribution", label_counts)
+    print(f"Saved disk cache to {cache_dir} ({len(meta_rows)} samples)", flush=True)
+    return DiskBackedCodeNetDataset(cache_dir, load_hashes=load_hashes)
