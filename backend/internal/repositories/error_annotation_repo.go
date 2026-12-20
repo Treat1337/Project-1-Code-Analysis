@@ -129,19 +129,21 @@ func mapOwenStatusFromAnalysis(analysisStatus, primaryLabel string) string {
 }
 
 type OwenPipelineUpdate struct {
-	SubmissionID    int64
-	UserID          int64
-	AnalysisStatus  string
-	ModelName       string
-	PipelineVersion string
-	CanonicalLabel  string
-	DiagnosticLabel string
-	FallbackLabel   string
-	FallbackSource  string
-	OwenStatus      string
-	Evidence        string
-	ReportJSON      string
-	Annotations     []models.ErrorAnnotation
+	SubmissionID       int64
+	UserID             int64
+	AnalysisStatus     string
+	ModelName          string
+	PipelineVersion    string
+	CanonicalLabel     string
+	DiagnosticLabel    string
+	OwenPrediction     string
+	OwenAnalysisStatus string
+	FallbackLabel      string
+	FallbackSource     string
+	OwenStatus         string
+	Evidence           string
+	ReportJSON         string
+	Annotations        []models.ErrorAnnotation
 }
 
 func (r *ErrorAnnotationRepository) ApplyOwenPipelineResult(ctx context.Context, p OwenPipelineUpdate) error {
@@ -186,6 +188,23 @@ func (r *ErrorAnnotationRepository) ApplyOwenPipelineResult(ctx context.Context,
 			return fmt.Errorf("save Owen analysis status: %w", err)
 		}
 
+		if p.OwenAnalysisStatus == "" {
+			if p.CanonicalLabel != "" {
+				p.OwenAnalysisStatus = "COMPLETED"
+			} else if p.OwenStatus == "FAILED" {
+				p.OwenAnalysisStatus = "FAILED"
+			} else {
+				p.OwenAnalysisStatus = "UNKNOWN"
+			}
+		}
+		owenPred := p.OwenPrediction
+		if owenPred == "" {
+			if p.CanonicalLabel != "" {
+				owenPred = p.CanonicalLabel
+			} else {
+				owenPred = "unknown"
+			}
+		}
 		finalDiagLabel := p.DiagnosticLabel
 		if finalDiagLabel == "" {
 			finalDiagLabel = p.CanonicalLabel
@@ -199,10 +218,17 @@ func (r *ErrorAnnotationRepository) ApplyOwenPipelineResult(ctx context.Context,
 		UPDATE submissions
 		SET owen_result_json = CASE WHEN ? <> '' THEN ? ELSE owen_result_json END,
 		    owen_status = ?,
+		    owen_prediction = ?,
+		    owen_analysis_status = ?,
+		    owen_evidence_summary = CASE WHEN ? <> '' THEN ? ELSE owen_evidence_summary END,
 		    owen_updated_at = CURRENT_TIMESTAMP,
 		    final_label = CASE
 		        WHEN ? <> '' THEN ?
 		        ELSE final_label
+		    END,
+		    final_diagnostic_label = CASE
+		        WHEN ? <> '' THEN ?
+		        ELSE final_diagnostic_label
 		    END,
 		    final_label_source = CASE
 		        WHEN ? <> '' THEN ?
@@ -227,6 +253,10 @@ func (r *ErrorAnnotationRepository) ApplyOwenPipelineResult(ctx context.Context,
 		WHERE id = ? AND user_id = ?`,
 			p.ReportJSON, p.ReportJSON,
 			p.OwenStatus,
+			owenPred,
+			p.OwenAnalysisStatus,
+			p.Evidence, p.Evidence,
+			finalDiagLabel, finalDiagLabel,
 			finalDiagLabel, finalDiagLabel,
 			finalDiagLabel, finalDiagSource,
 			p.CanonicalLabel, p.CanonicalLabel, p.FallbackLabel, p.FallbackLabel,

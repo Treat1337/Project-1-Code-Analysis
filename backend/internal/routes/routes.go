@@ -41,6 +41,7 @@ func NewRouter(deps Dependencies) http.Handler {
 	mux.Handle("POST /api/auth/change-password", requireAuth(csrfProtect(http.HandlerFunc(deps.AuthHandler.ChangePassword))))
 
 	if deps.CodeHandler != nil {
+		mux.HandleFunc("GET /api/problems/{id}/limits", deps.CodeHandler.GetProblemLimits)
 		mux.Handle("POST /api/code/run", requireAuth(csrfProtect(http.HandlerFunc(deps.CodeHandler.Run))))
 		mux.Handle("POST /api/code/submit", requireAuth(csrfProtect(http.HandlerFunc(deps.CodeHandler.Submit))))
 	}

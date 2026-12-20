@@ -41,12 +41,19 @@ from scripts.codenet_dataset import (
     VALID_EVAL_MODES,
     balance_train_indices,
     compute_label_distribution,
+    filter_indices_by_label_config,
     format_model_text,
     load_examples as load_dataset_examples,
     prepare_dataset_cache,
     resolve_label_config_name,
     split_dataset_indices,
     summarize_split,
+)
+from scripts.evaluation_utils import (
+    build_confused_pair_report,
+    check_low_recall_warnings,
+    compute_inv_sqrt_class_weights,
+    compute_prediction_distribution,
 )
 
 
@@ -173,6 +180,12 @@ def main() -> None:
         default=2,
         help="Number of passes over chunks for SGDClassifier partial_fit (default: 2)",
     )
+    parser.add_argument(
+        "--time-budget-sec",
+        type=float,
+        default=0.0,
+        help="Optional wall-clock budget in seconds for this model (0 means unlimited)",
+    )
     args = parser.parse_args()
     if not args.dataset.is_file() and not args.dataset.is_dir():
         parser.error(f"Dataset not found: {args.dataset}")
@@ -217,11 +230,25 @@ def main() -> None:
             load_hashes=(args.eval_mode == "known_problem"),
         )
 
-    counts = Counter(sample["label"] for sample in examples)
-    if len(counts) < 2 or min(counts.values(), default=0) < 2:
+    import time as _time
+    train_wall_start = _time.perf_counter()
+
+    kept_indices, label_order, label_filter_stats = filter_indices_by_label_config(
+        examples, label_config=resolved_config
+    )
+    kept_counts = label_filter_stats.get("distribution", {})
+    if len(kept_counts) < 2 or min(kept_counts.values(), default=0) < 2:
         if disk_dataset is not None:
             disk_dataset.close()
-        parser.error("Dataset cần ít nhất 2 nhãn và mỗi nhãn có ít nhất 2 mẫu.")
+        parser.error(
+            f"Filtered dataset needs at least 2 labels with >=2 samples each. Got: {kept_counts}"
+        )
+    if resolved_config:
+        print(
+            f"Classifier | label_config='{resolved_config}' kept {len(kept_indices)}/{len(examples)} "
+            f"samples | dropped={label_filter_stats.get('dropped_by_label', {})}",
+            flush=True,
+        )
 
     raw_train_idx, val_idx, test_idx, split_name = split_dataset_indices(
         examples,
@@ -229,6 +256,7 @@ def main() -> None:
         test_size=args.test_size,
         seed=args.seed,
         eval_mode=args.eval_mode,
+        subset_indices=kept_indices,
     )
     dist_before = compute_label_distribution(raw_train_idx, examples)
     train_idx = balance_train_indices(
@@ -237,7 +265,6 @@ def main() -> None:
     dist_after = compute_label_distribution(train_idx, examples)
     split_summary = summarize_split(examples, raw_train_idx, val_idx, test_idx, split_name)
 
-    label_order = sorted(counts)
     chunk_size = max(1, int(args.chunk_size))
     use_chunked = disk_dataset is not None or len(train_idx) > chunk_size
 
@@ -245,7 +272,7 @@ def main() -> None:
         f"===== Model: Token Hashing/TF-IDF + Static C++ Metrics + Logistic Regression (Chunked={use_chunked}) =====\n"
         f"Config={resolved_config or 'legacy'} | Eval={args.eval_mode} ({split_name}) | "
         f"Balance={args.balance_strategy} | train={len(train_idx)} (from {len(raw_train_idx)}) | "
-        f"val={len(val_idx)} | test={len(test_idx)} | {len(counts)} labels | chunk_size={chunk_size}",
+        f"val={len(val_idx)} | test={len(test_idx)} | {len(label_order)} labels | chunk_size={chunk_size}",
         flush=True,
     )
 
@@ -283,9 +310,9 @@ def main() -> None:
 
         class_weight_map: dict[str, float] | None = None
         if args.balance_strategy == "class_weight":
-            train_y_all = np.array([examples[i]["label"] for i in train_idx])
-            cw = compute_class_weight("balanced", classes=np.array(label_order), y=train_y_all)
-            class_weight_map = dict(zip(label_order, cw.tolist()))
+            train_y_all = [examples[i]["label"] for i in train_idx]
+            class_weight_map = compute_inv_sqrt_class_weights(train_y_all, label_order)
+            print(f"Classifier | inv_sqrt class_weights (mean=1.0): { {k: round(v, 4) for k, v in class_weight_map.items()} }", flush=True)
             del train_y_all
             gc.collect()
 
@@ -396,23 +423,36 @@ def main() -> None:
     macro_prec = round(precision_score(test_y, predictions, labels=label_order, average="macro", zero_division=0), 4)
     macro_rec = round(recall_score(test_y, predictions, labels=label_order, average="macro", zero_division=0), 4)
     macro_f1 = round(f1_score(test_y, predictions, labels=label_order, average="macro", zero_division=0), 4)
+    weighted_f1 = round(f1_score(test_y, predictions, labels=label_order, average="weighted", zero_division=0), 4)
+    confused_pairs = build_confused_pair_report(cm, label_order)
+    pred_dist = compute_prediction_distribution(predictions, label_order)
+    low_recall_warnings = check_low_recall_warnings(cls_report_dict, label_order)
+    training_time_sec = round(_time.perf_counter() - train_wall_start, 3)
 
     print(
         f"\n[CLASSIFIER] Test Accuracy={acc:.4f} | Macro-P={macro_prec:.4f} | "
-        f"Macro-R={macro_rec:.4f} | Macro-F1={macro_f1:.4f}",
+        f"Macro-R={macro_rec:.4f} | Macro-F1={macro_f1:.4f} | Weighted-F1={weighted_f1:.4f} | "
+        f"time={training_time_sec:.1f}s",
         flush=True,
     )
+    if low_recall_warnings:
+        for w in low_recall_warnings:
+            print(f"[CLASSIFIER] {w}", flush=True)
     print(f"[CLASSIFIER] Confusion Matrix (labels={label_order}):", flush=True)
     print(cm, flush=True)
+    print(f"[CLASSIFIER] Prediction distribution: {pred_dist}", flush=True)
     print(f"[CLASSIFIER] Classification Report:\n{cls_report_text}", flush=True)
 
     report: dict[str, Any] = {
         "model": "tfidf_static_logistic_regression",
         "dataset": str(args.dataset),
         "label_config": resolved_config or "legacy",
+        "label_filter_stats": label_filter_stats,
         "eval_mode": args.eval_mode,
         "balance_strategy": args.balance_strategy,
-        "sample_count": len(examples),
+        "class_weight_formula": "inv_sqrt_freq_mean1" if args.balance_strategy == "class_weight" else "none",
+        "class_weights": {k: round(v, 6) for k, v in class_weight_map.items()} if (use_chunked and class_weight_map) else None,
+        "sample_count": len(kept_indices),
         "train_count": len(train_idx),
         "raw_train_count": len(raw_train_idx),
         "val_count": len(val_idx),
@@ -421,14 +461,20 @@ def main() -> None:
         "split_summary": split_summary,
         "distribution_before_sampling": dist_before,
         "distribution_after_sampling": dist_after,
+        "prediction_distribution": pred_dist,
+        "low_recall_warnings": low_recall_warnings,
         "labels": label_order,
+        "epochs_completed": int(args.epochs),
+        "training_time_sec": training_time_sec,
         "val_accuracy": round(val_acc, 4),
         "val_macro_f1": round(val_f1, 4),
         "accuracy": acc,
         "macro_precision": macro_prec,
         "macro_recall": macro_rec,
         "macro_f1": macro_f1,
+        "weighted_f1": weighted_f1,
         "confusion_matrix": cm.tolist(),
+        "confused_pairs": confused_pairs,
         "classification_report": cls_report_dict,
     }
 

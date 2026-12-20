@@ -81,7 +81,8 @@ def resolve_label_config_name(
         if normalized == key.lower() or normalized in aliases:
             return key
     raise ValueError(
-        f"Unknown label_config '{label_config}'. Expected one of: config_a (binary), config_b (three_class), legacy."
+        f"Unknown label_config '{label_config}'. Expected one of: "
+        "ai_only, ai_only_5class, config_a (binary), config_b (three_class), legacy."
     )
 
 
@@ -743,18 +744,98 @@ def _split_grouped(
     return None
 
 
+def filter_indices_by_label_config(
+    examples: list[dict[str, Any]],
+    label_config: str | None = None,
+    config_path: Path | None = None,
+) -> tuple[list[int], list[str], dict[str, Any]]:
+    """
+    Return (kept_indices, classes, stats) for applying label_config over an existing
+    legacy cache without duplicating the cache on disk or mutating raw labels.
+    Strictly forbids Accepted and Compile Error in AI-only configs.
+    """
+    resolved = resolve_label_config_name(label_config, config_path=config_path)
+    if resolved is None:
+        dist = Counter(str(ex.get("label", "")) for ex in examples)
+        return list(range(len(examples))), sorted(dist.keys()), {
+            "label_config": "legacy",
+            "input_count": len(examples),
+            "kept_count": len(examples),
+            "dropped_count": 0,
+            "dropped_by_label": {},
+            "distribution": dict(sorted(dist.items())),
+        }
+
+    cfg = load_label_configs(config_path)
+    spec = cfg["configs"][resolved]
+    mapping: dict[str, str] = spec["mapping"]
+    never_include = set(cfg.get("tier_ownership", {}).get("ai_candidates", {}).get("never_include", []))
+    is_ai_only = resolved.startswith("ai_only")
+
+    kept_indices: list[int] = []
+    dropped_by_label: Counter[str] = Counter()
+    kept_dist: Counter[str] = Counter()
+    for idx, ex in enumerate(examples):
+        raw_lbl = str(ex.get("label", "")).strip()
+        target = mapping.get(raw_lbl)
+        if target is None or (is_ai_only and target in never_include):
+            dropped_by_label[raw_lbl or "<empty>"] += 1
+            continue
+        kept_indices.append(idx)
+        kept_dist[target] += 1
+
+    if is_ai_only:
+        overlap = set(kept_dist.keys()) & never_include
+        if overlap:
+            raise ValueError(f"AI-only config '{resolved}' must not contain excluded labels: {sorted(overlap)}")
+
+    classes = sorted(kept_dist.keys())
+    stats = {
+        "label_config": resolved,
+        "config_name": spec.get("name", resolved),
+        "expected_classes": list(spec.get("classes", [])),
+        "present_classes": classes,
+        "missing_classes": sorted(set(spec.get("classes", [])) - set(classes)),
+        "input_count": len(examples),
+        "kept_count": len(kept_indices),
+        "dropped_count": len(examples) - len(kept_indices),
+        "dropped_by_label": dict(dropped_by_label.most_common()),
+        "distribution": dict(sorted(kept_dist.items())),
+        "excluded_reason": spec.get("excluded_reason", {}),
+    }
+    return kept_indices, classes, stats
+
+
 def split_dataset_indices(
     examples: list[dict[str, Any]],
     val_size: float = 0.15,
     test_size: float = 0.15,
     seed: int = 42,
     eval_mode: str = "unseen_problem",
+    subset_indices: list[int] | None = None,
 ) -> tuple[list[int], list[int], list[int], str]:
     """
     Split into train/val/test according to eval_mode:
       - 'unseen_problem': Problem IDs are strictly disjoint across train/val/test ('problem-disjoint').
       - 'known_problem': Problem IDs may overlap, but submission_id and normalized code hashes are disjoint ('known-problem').
+    If subset_indices is provided, splits strictly within those indices and maps back to original indices.
     """
+    if subset_indices is not None:
+        sub_examples = [examples[i] for i in subset_indices]
+        tr, va, te, split_name = split_dataset_indices(
+            sub_examples,
+            val_size=val_size,
+            test_size=test_size,
+            seed=seed,
+            eval_mode=eval_mode,
+            subset_indices=None,
+        )
+        return (
+            [subset_indices[i] for i in tr],
+            [subset_indices[i] for i in va],
+            [subset_indices[i] for i in te],
+            split_name,
+        )
     if eval_mode not in VALID_EVAL_MODES:
         raise ValueError(f"eval_mode must be one of {VALID_EVAL_MODES}, got '{eval_mode}'")
     if not (0.0 < val_size < 1.0 and 0.0 < test_size < 1.0 and val_size + test_size < 1.0):
@@ -1150,6 +1231,23 @@ def prepare_dataset_cache(
         max_per_label=max_per_label,
     ):
         print(f"Cache hit | reusing prepared dataset at {cache_dir}", flush=True)
+        return DiskBackedCodeNetDataset(cache_dir, load_hashes=load_hashes)
+    if (
+        not force
+        and resolved_config is not None
+        and is_valid_dataset_cache(
+            cache_dir,
+            dataset_path,
+            label_config=None,
+            include_rare_labels=include_rare_labels,
+            folder_fraction=folder_fraction,
+            max_per_label=max_per_label,
+        )
+    ):
+        print(
+            f"Cache hit (superset legacy cache) | reusing {cache_dir} for label_config='{resolved_config}' without rebuilding",
+            flush=True,
+        )
         return DiskBackedCodeNetDataset(cache_dir, load_hashes=load_hashes)
 
     cache_dir.mkdir(parents=True, exist_ok=True)

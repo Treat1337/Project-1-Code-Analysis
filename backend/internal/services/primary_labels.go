@@ -41,8 +41,24 @@ type ConsensusOutcome struct {
 
 // classifyExecutionVerdict maps compiler/runner output to a Tier-1 Execution Verdict
 // and determines whether Tier-2 (3-Model Consensus) should be invoked.
+//
+// Official responsibility table:
+//   - accepted              -> Online Judge,   AI: NO,  Owen: NO
+//   - compile_error         -> Compiler,       AI: NO,  Owen: NO
+//   - wrong_answer          -> Output Checker, AI: YES, Owen: YES
+//   - runtime_error         -> Runtime Monitor,AI: YES, Owen: YES
+//   - time_limit_exceeded   -> Runtime Monitor,AI: YES, Owen: YES
+//   - memory_limit_exceeded -> Memory Monitor, AI: NO,  Owen: NO
+//   - presentation_error    -> Output Checker, AI: NO,  Owen: NO
+//   - output_limit_exceeded -> Output Monitor, AI: NO,  Owen: NO
+//   - internal_error        -> Internal Error, AI: NO,  Owen: NO
 func classifyExecutionVerdict(compErr error, compRes *CompilerResult) (verdict string, shouldRunModels bool, compilerLabel string) {
 	if compErr != nil || compRes == nil {
+		return "INTERNAL_ERROR", false, ""
+	}
+	if strings.EqualFold(strings.TrimSpace(compRes.JudgeStatus), "internal_error") ||
+		strings.EqualFold(strings.TrimSpace(compRes.Verdict), "internal error") ||
+		strings.EqualFold(strings.TrimSpace(compRes.Verdict), "internal_error") {
 		return "INTERNAL_ERROR", false, ""
 	}
 	if compRes.CompileStatus == "compile_error" || normalizePrimaryLabel(compRes.Verdict) == "compile_error" {
@@ -51,14 +67,18 @@ func classifyExecutionVerdict(compErr error, compRes *CompilerResult) (verdict s
 	switch normalizePrimaryLabel(compRes.Verdict) {
 	case "accepted":
 		return "ACCEPTED", false, ""
-	case "wrong_answer", "presentation_error", "output_limit_exceeded":
+	case "wrong_answer":
 		return "WRONG_ANSWER", true, ""
 	case "time_limit_exceeded":
 		return "TIME_LIMIT_EXCEEDED", true, ""
-	case "memory_limit_exceeded":
-		return "MEMORY_LIMIT_EXCEEDED", true, ""
 	case "runtime_error":
 		return "RUNTIME_ERROR", true, ""
+	case "memory_limit_exceeded":
+		return "MEMORY_LIMIT_EXCEEDED", false, ""
+	case "presentation_error":
+		return "PRESENTATION_ERROR", false, ""
+	case "output_limit_exceeded":
+		return "OUTPUT_LIMIT_EXCEEDED", false, ""
 	default:
 		if compRes.ExitCode != 0 {
 			return "RUNTIME_ERROR", true, ""

@@ -38,6 +38,11 @@ _BOUND_LINE_RE = re.compile(
 _LARGE_INT_RE = re.compile(r"10\s*\^\s*\{?\s*(1[0-8]|9)\s*\}?|2\s*\^\s*\{?\s*(3[1-9]|[4-6]\d)\s*\}?")
 
 
+DEFAULT_TIME_LIMIT_MS = 2000
+DEFAULT_MEMORY_LIMIT_KB = 262144
+_META_CACHE_BY_DIR: dict[str, dict[str, dict[str, Any]]] = {}
+
+
 def load_problem_metadata_map(metadata_dir: Path) -> dict[str, dict[str, Any]]:
     """Load time_limit (ms) and memory_limit (KB) from Project_CodeNet/metadata/problem_list.csv."""
     problem_list = metadata_dir / "problem_list.csv"
@@ -51,13 +56,98 @@ def load_problem_metadata_map(metadata_dir: Path) -> dict[str, dict[str, Any]]:
                 continue
             tl_raw = (row.get("time_limit") or "").strip()
             ml_raw = (row.get("memory_limit") or "").strip()
+            tl_val = int(tl_raw) if tl_raw.isdigit() and int(tl_raw) > 0 else None
+            ml_val = int(ml_raw) if ml_raw.isdigit() and int(ml_raw) > 0 else None
             mapping[pid] = {
                 "name": (row.get("name") or "").strip(),
                 "dataset": (row.get("dataset") or "").strip(),
-                "time_limit_ms": int(tl_raw) if tl_raw.isdigit() else None,
-                "memory_limit_kb": int(ml_raw) if ml_raw.isdigit() else None,
+                "time_limit_ms": tl_val,
+                "memory_limit_kb": ml_val,
             }
     return mapping
+
+
+def get_cached_problem_metadata_map(metadata_dir: Path) -> dict[str, dict[str, Any]]:
+    """Return cached metadata map for metadata_dir without re-reading CSV per request."""
+    key = str(metadata_dir.resolve())
+    cached = _META_CACHE_BY_DIR.get(key)
+    if cached is None:
+        cached = load_problem_metadata_map(metadata_dir)
+        _META_CACHE_BY_DIR[key] = cached
+    return cached
+
+
+def clear_problem_metadata_cache() -> None:
+    """Clear cached metadata maps (useful for tests or explicit reloads)."""
+    _META_CACHE_BY_DIR.clear()
+
+
+def format_time_limit_ms(time_limit_ms: int) -> str:
+    if time_limit_ms % 1000 == 0:
+        return f"{time_limit_ms // 1000}s"
+    return f"{time_limit_ms / 1000:g}s"
+
+
+def format_memory_limit_kb(memory_limit_kb: int) -> str:
+    if memory_limit_kb % 1024 == 0:
+        return f"{memory_limit_kb // 1024}MB"
+    return f"{memory_limit_kb}KB"
+
+
+def resolve_problem_limits(
+    problem_id: str | None,
+    *,
+    metadata_dir: Path | None = None,
+    override_time_limit_ms: int | None = None,
+    override_memory_limit_kb: int | None = None,
+) -> dict[str, Any]:
+    """Resolve safe positive time_limit_ms (ms) and memory_limit_kb (KB) for problem_id."""
+    pid = (problem_id or "").strip()
+    meta: dict[str, Any] = {}
+    if metadata_dir is not None and _PROBLEM_ID_RE.match(pid):
+        meta = get_cached_problem_metadata_map(metadata_dir).get(pid, {})
+
+    missing: list[str] = []
+    if override_time_limit_ms is not None and override_time_limit_ms > 0:
+        tl_ms = int(override_time_limit_ms)
+        tl_from_meta = True
+    elif isinstance(meta.get("time_limit_ms"), int) and meta["time_limit_ms"] > 0:
+        tl_ms = int(meta["time_limit_ms"])
+        tl_from_meta = True
+    else:
+        tl_ms = DEFAULT_TIME_LIMIT_MS
+        tl_from_meta = False
+        missing.append("time_limit")
+
+    if override_memory_limit_kb is not None and override_memory_limit_kb > 0:
+        ml_kb = int(override_memory_limit_kb)
+        ml_from_meta = True
+    elif isinstance(meta.get("memory_limit_kb"), int) and meta["memory_limit_kb"] > 0:
+        ml_kb = int(meta["memory_limit_kb"])
+        ml_from_meta = True
+    else:
+        ml_kb = DEFAULT_MEMORY_LIMIT_KB
+        ml_from_meta = False
+        missing.append("memory_limit")
+
+    if tl_from_meta and ml_from_meta:
+        source = "metadata"
+    elif tl_from_meta or ml_from_meta:
+        source = "partial_fallback"
+    else:
+        source = "fallback"
+
+    return {
+        "problem_id": pid,
+        "time_limit_ms": tl_ms,
+        "memory_limit_kb": ml_kb,
+        "time_limit_unit": "ms",
+        "memory_limit_unit": "KB",
+        "time_limit_display": format_time_limit_ms(tl_ms),
+        "memory_limit_display": format_memory_limit_kb(ml_kb),
+        "source": source,
+        "missing_fields": missing,
+    }
 
 
 def resolve_problem_context(

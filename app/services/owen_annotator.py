@@ -34,6 +34,13 @@ from app.services.taxonomy import get_taxonomy_summary_for_prompt, get_valid_lab
 logger = logging.getLogger(__name__)
 _OLLAMA_SEMAPHORE = threading.Semaphore(2)
 
+OWEN_ALLOWED_LABELS = frozenset({
+    "wrong_answer",
+    "runtime_error",
+    "time_limit_exceeded",
+    "unknown",
+})
+
 
 class OwenAPIError(RuntimeError):
     """Raised when Owen LLM provider fails or returns invalid output."""
@@ -166,13 +173,11 @@ def build_owen_annotation_prompt(
         "LOGIC_*, IO_INPUT_ERROR, IO_OUTPUT_ERROR, TYPE_*, DESIGN_* -> wrong_answer unless evidence proves a pure formatting mismatch; "
         "RUNTIME_*/MEMORY_* -> runtime_error, PERF_* -> time_limit_exceeded. "
         "Use presentation_error only for a whitespace/format-only output mismatch.\n"
-        "11. Separately classify the submission's primary verdict using exactly one of these canonical IDs: "
-        "`accepted`, `compile_error`, `memory_limit_exceeded`, `output_limit_exceeded`, "
-        "`presentation_error`, `runtime_error`, `time_limit_exceeded`, `wrong_answer`. "
-        "Return it as `primary_label` with concrete `primary_label_evidence`; use null and an empty evidence "
-        "string when the verdict is uncertain or the evidence is insufficient. Do not copy taxonomy `label_id` "
-        "values into `primary_label`. A compile failure is never a runtime error, and `accepted` requires an "
-        "explicit Accepted verdict from the compiler/test runner.\n"
+        "11. Separately classify the submission's diagnostic label using ONLY one of these 4 allowed values: "
+        "`wrong_answer`, `runtime_error`, `time_limit_exceeded`, `unknown`. "
+        "Return it as `primary_label` with concrete `primary_label_evidence`. "
+        "Use `unknown` and an empty evidence string whenever evidence is insufficient, ambiguous, or outside those 3 concrete verdicts. "
+        "Never copy taxonomy `label_id` values or other verdicts (such as `accepted`, `compile_error`, `memory_limit_exceeded`, `presentation_error`, `output_limit_exceeded`) into `primary_label`.\n"
         "12. ONLY use exact `label_id` values from the Approved Error Taxonomy below.\n\n"
         f"{taxonomy_text}\n\n"
         "INPUT CONTEXT:\n"
@@ -608,20 +613,21 @@ def validate_owen_output(
     )
     primary_label_evidence = output.primary_label_evidence.strip()
     if output.primary_label and not primary_label:
-        warnings.append(f"Rejected unknown primary_label '{primary_label}'")
+        warnings.append(f"Rejected unknown primary_label '{output.primary_label}'")
+        primary_label = "unknown"
         primary_label_evidence = ""
-    elif primary_label and primary_label not in PRIMARY_LABELS:
-        primary_label = ""
+    elif primary_label and primary_label not in OWEN_ALLOWED_LABELS:
+        warnings.append(f"Restricted Owen primary_label '{primary_label}' to 'unknown' (only 4 allowed labels)")
+        primary_label = "unknown"
         primary_label_evidence = ""
-    elif primary_label and not primary_label_evidence:
-        warnings.append("Rejected primary_label without concrete evidence")
-        primary_label = ""
-    if primary_label == "accepted" and normalize_primary_label(original_verdict) != "accepted":
-        warnings.append("Rejected accepted primary_label without an Accepted runner verdict")
-        primary_label = ""
+    elif primary_label in {"wrong_answer", "runtime_error", "time_limit_exceeded"} and not primary_label_evidence:
+        warnings.append("Rejected primary_label without concrete evidence; defaulting to 'unknown'")
+        primary_label = "unknown"
+    elif not primary_label:
+        primary_label = "unknown"
         primary_label_evidence = ""
     output = output.model_copy(update={
-        "primary_label": primary_label or None,
+        "primary_label": primary_label,
         "primary_label_evidence": primary_label_evidence,
     })
     filtered_labels: list[OwenLabelItem] = []

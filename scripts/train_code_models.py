@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import argparse
+import array
 import copy
 import gc
 import json
+import os
+import pickle
 import random
 import sys
 import time
@@ -82,12 +85,22 @@ from scripts.codenet_dataset import (
     VALID_EVAL_MODES,
     balance_train_indices,
     compute_label_distribution,
+    filter_indices_by_label_config,
     format_model_text,
     load_examples as load_dataset_examples,
     prepare_dataset_cache,
     resolve_label_config_name,
     split_dataset_indices,
     summarize_split,
+)
+from scripts.evaluation_utils import (
+    build_confused_pair_report,
+    capture_random_state,
+    check_low_recall_warnings,
+    compute_inv_sqrt_class_weights,
+    compute_prediction_distribution,
+    restore_random_state,
+    validate_checkpoint_compatibility,
 )
 
 
@@ -141,6 +154,191 @@ def _release_memory(device: torch.device | None = None) -> None:
         torch.cuda.empty_cache()
 
 
+def _atomic_torch_save(payload: Any, path: Path) -> None:
+    """Save a PyTorch checkpoint atomically via a temp file + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f"{path.name}.tmp")
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, path)
+
+
+def _stratified_sample_indices(
+    indices: list[int],
+    examples: list[dict[str, Any]],
+    max_samples: int,
+    seed: int,
+) -> tuple[list[int], dict[str, int], dict[str, int]]:
+    """Deterministically subsample indices while preserving label proportions and rare labels."""
+    before_dist = compute_label_distribution(indices, examples)
+    if max_samples <= 0 or len(indices) <= max_samples:
+        return list(indices), before_dist, before_dist
+
+    by_label: dict[str, list[int]] = {}
+    for idx in indices:
+        lbl = examples[idx]["label"]
+        by_label.setdefault(lbl, []).append(idx)
+
+    total = len(indices)
+    # Allocate proportional quotas, guaranteeing at least min(len(bucket), 2) for rare labels
+    quotas: dict[str, int] = {}
+    for lbl, bucket in by_label.items():
+        min_keep = min(len(bucket), 2)
+        prop = int(round(len(bucket) / total * max_samples))
+        quotas[lbl] = max(min_keep, min(len(bucket), prop))
+
+    # Adjust total to match max_samples without dropping rare labels below min_keep
+    diff = sum(quotas.values()) - max_samples
+    if diff > 0:
+        for lbl in sorted(quotas, key=lambda k: quotas[k], reverse=True):
+            if diff <= 0:
+                break
+            min_keep = min(len(by_label[lbl]), 2)
+            reducible = max(0, quotas[lbl] - min_keep)
+            take = min(diff, reducible)
+            quotas[lbl] -= take
+            diff -= take
+    elif diff < 0:
+        need = -diff
+        for lbl in sorted(quotas, key=lambda k: len(by_label[k]) - quotas[k], reverse=True):
+            if need <= 0:
+                break
+            room = len(by_label[lbl]) - quotas[lbl]
+            add = min(need, room)
+            quotas[lbl] += add
+            need -= add
+
+    rng = random.Random(seed)
+    selected: list[int] = []
+    for lbl in sorted(by_label):
+        bucket = by_label[lbl]
+        q = quotas[lbl]
+        if q >= len(bucket):
+            selected.extend(bucket)
+        else:
+            selected.extend(rng.sample(bucket, q))
+    selected.sort()
+    after_dist = compute_label_distribution(selected, examples)
+    return selected, before_dist, after_dist
+
+
+def _serialize_ast_trees(trees: list[Any]) -> bytes:
+    """Iteratively serialize list[AstTree] into flat int32 bytes (no recursion)."""
+    buf = array.array("i", [len(trees)])
+    stack: list[Any] = list(reversed(trees))
+    while stack:
+        token_id, children = stack.pop()
+        buf.append(int(token_id))
+        buf.append(len(children))
+        for child in reversed(children):
+            stack.append(child)
+    return buf.tobytes()
+
+
+def _deserialize_ast_trees(blob: bytes) -> list[Any]:
+    """Iteratively deserialize flat int32 bytes back into list[AstTree] (no recursion)."""
+    buf = array.array("i")
+    buf.frombytes(blob)
+    if not buf:
+        return []
+    num_trees = buf[0]
+    pos = 1
+    trees: list[Any] = []
+    for _ in range(num_trees):
+        # Stack items: (is_exit, token_id, child_count)
+        stack: list[tuple[bool, int, int]] = [(False, 0, 0)]
+        results: list[Any] = []
+        while stack:
+            is_exit, tok, c_cnt = stack.pop()
+            if is_exit:
+                children = tuple(results[-c_cnt:])
+                del results[-c_cnt:]
+                results.append((tok, children))
+                continue
+            tok = buf[pos]
+            c_cnt = buf[pos + 1]
+            pos += 2
+            if c_cnt == 0:
+                results.append((tok, ()))
+            else:
+                stack.append((True, tok, c_cnt))
+                for _c in range(c_cnt):
+                    stack.append((False, 0, 0))
+        trees.append(results[0])
+    return trees
+
+
+class _ASTDiskCache:
+    """Append-only binary disk cache mapping dataset index -> pickled AstTree list."""
+
+    def __init__(self, cache_dir: Path, num_samples: int, signature: dict[str, Any]) -> None:
+        self.cache_dir = Path(cache_dir)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.sig_path = self.cache_dir / "signature.json"
+        self.bin_path = self.cache_dir / "trees.bin"
+        self.off_path = self.cache_dir / "offsets.npy"
+        self.len_path = self.cache_dir / "lengths.npy"
+
+        reuse = False
+        if self.sig_path.is_file() and self.bin_path.is_file() and self.off_path.is_file() and self.len_path.is_file():
+            try:
+                existing_sig = json.loads(self.sig_path.read_text(encoding="utf-8"))
+                if existing_sig == signature:
+                    reuse = True
+            except (OSError, ValueError):
+                reuse = False
+
+        if reuse:
+            self.offsets = np.load(self.off_path)
+            self.lengths = np.load(self.len_path)
+            if len(self.offsets) != num_samples or len(self.lengths) != num_samples:
+                reuse = False
+
+        if not reuse:
+            self.offsets = np.full(num_samples, -1, dtype=np.int64)
+            self.lengths = np.zeros(num_samples, dtype=np.int32)
+            self.bin_path.write_bytes(b"")
+            self.sig_path.write_text(json.dumps(signature, sort_keys=True), encoding="utf-8")
+            self.flush_index()
+
+        self._wfh = self.bin_path.open("ab")
+        self._rfh = self.bin_path.open("rb")
+        self._write_pos = self.bin_path.stat().st_size
+        self._dirty = False
+
+    def has(self, idx: int) -> bool:
+        return int(self.offsets[idx]) >= 0
+
+    def get(self, idx: int) -> list[Any]:
+        off = int(self.offsets[idx])
+        length = int(self.lengths[idx])
+        self._rfh.seek(off)
+        return _deserialize_ast_trees(self._rfh.read(length))
+
+    def put(self, idx: int, trees: list[Any]) -> None:
+        blob = _serialize_ast_trees(trees)
+        off = self._write_pos
+        self._wfh.write(blob)
+        self._write_pos += len(blob)
+        self.offsets[idx] = off
+        self.lengths[idx] = len(blob)
+        self._dirty = True
+
+    def flush_index(self) -> None:
+        if hasattr(self, "_wfh") and not self._wfh.closed:
+            self._wfh.flush()
+        np.save(self.off_path, self.offsets)
+        np.save(self.len_path, self.lengths)
+        self._dirty = False
+
+    def close(self) -> None:
+        if self._dirty:
+            self.flush_index()
+        for fh_name in ("_wfh", "_rfh"):
+            fh = getattr(self, fh_name, None)
+            if fh is not None and not fh.closed:
+                fh.close()
+
+
 def _bucket_chunk_by_length(
     disk_dataset: DiskBackedCodeNetDataset,
     c_idx: list[int],
@@ -172,10 +370,11 @@ def _batches(indices: list[int], batch_size: int, shuffle: bool) -> list[list[in
 
 
 def _class_weights(labels: list[str], classes: list[str], device: torch.device) -> Tensor:
-    weights = compute_class_weight(
-        class_weight="balanced",
-        classes=np.array(classes),
-        y=np.array(labels),
+    weight_map = compute_inv_sqrt_class_weights(labels, classes)
+    weights = [weight_map[c] for c in classes]
+    print(
+        f"Class weights (inv_sqrt_freq_mean1): { {c: round(weight_map[c], 6) for c in classes} }",
+        flush=True,
     )
     return torch.tensor(weights, dtype=torch.float32, device=device)
 
@@ -212,7 +411,13 @@ def _print_and_build_report(
         f1_score(true_labels, predicted_labels, labels=classes, average="macro", zero_division=0),
         4,
     )
+    weighted_f1 = round(
+        f1_score(true_labels, predicted_labels, labels=classes, average="weighted", zero_division=0),
+        4,
+    )
     cm = confusion_matrix(true_labels, predicted_labels, labels=classes)
+    confused_pairs = build_confused_pair_report(cm, classes)
+    pred_dist = compute_prediction_distribution(predicted_labels, classes)
     cls_report_text = classification_report(
         true_labels,
         predicted_labels,
@@ -227,11 +432,16 @@ def _print_and_build_report(
         output_dict=True,
         zero_division=0,
     )
+    low_recall_warnings = check_low_recall_warnings(cls_report_dict, classes)
     print(
         f"\n[{model_name.upper()}] Test Accuracy={acc:.4f} | Macro-P={macro_prec:.4f} | "
-        f"Macro-R={macro_rec:.4f} | Macro-F1={macro_f1:.4f}",
+        f"Macro-R={macro_rec:.4f} | Macro-F1={macro_f1:.4f} | Weighted-F1={weighted_f1:.4f}",
         flush=True,
     )
+    if low_recall_warnings:
+        for w in low_recall_warnings:
+            print(f"[{model_name.upper()}] {w}", flush=True)
+    print(f"[{model_name.upper()}] Prediction distribution: {pred_dist}", flush=True)
     print(f"[{model_name.upper()}] Confusion Matrix (labels={classes}):", flush=True)
     print(cm, flush=True)
     print(f"[{model_name.upper()}] Classification Report:\n{cls_report_text}", flush=True)
@@ -242,8 +452,13 @@ def _print_and_build_report(
         "macro_precision": macro_prec,
         "macro_recall": macro_rec,
         "macro_f1": macro_f1,
+        "weighted_f1": weighted_f1,
         "labels": classes,
+        "epochs_completed": len(epoch_history),
+        "prediction_distribution": pred_dist,
+        "low_recall_warnings": low_recall_warnings,
         "confusion_matrix": cm.tolist(),
+        "confused_pairs": confused_pairs,
         "classification_report": cls_report_dict,
         "epoch_history": epoch_history,
     }
@@ -331,7 +546,7 @@ def _fit_static_scaler_chunked(
     sq_acc = np.zeros(dim, dtype=np.float64)
     for start in range(0, n_total, chunk_size):
         c_idx = train_indices[start : start + chunk_size]
-        arr = np.asarray(raw_static[c_idx], dtype=np.float64)
+        arr = np.nan_to_num(np.asarray(raw_static[c_idx], dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
         mean_acc += arr.sum(axis=0)
         sq_acc += np.square(arr).sum(axis=0)
         del arr
@@ -339,7 +554,7 @@ def _fit_static_scaler_chunked(
     var = np.maximum(0.0, sq_acc / n_total - np.square(mean))
     std = np.sqrt(var)
     std[std < 1e-6] = 1.0
-    return StaticFeatureScaler(mean=mean.astype(np.float32), std=std.astype(np.float32))
+    return StaticFeatureScaler(mean=mean.astype(np.float32), scale=std.astype(np.float32))
 
 
 def train_codebert(
@@ -367,6 +582,7 @@ def train_codebert(
     resume: bool = True,
     force: bool = False,
     chunk_size: int = 50000,
+    time_budget_sec: float = 0.0,
 ) -> dict[str, Any]:
     model_dir = output_dir / "codebert"
     model_dir.mkdir(parents=True, exist_ok=True)
@@ -528,6 +744,10 @@ def train_codebert(
 
     ckpt_last_path = model_dir / "checkpoint_last.pt"
     ckpt_best_path = model_dir / "checkpoint_best.pt"
+    active_label_config = str((extra_metadata or {}).get("label_config", "legacy"))
+    model_deadline = (time.monotonic() + time_budget_sec) if time_budget_sec > 0 else None
+    stop_reason = "completed_epochs"
+    global_step = 0
     start_epoch = 0
     resume_chunk = 0
     best_val_f1 = -1.0
@@ -535,19 +755,29 @@ def train_codebert(
     epoch_history: list[dict[str, Any]] = []
     if resume and not force and ckpt_last_path.is_file():
         ckpt = torch.load(ckpt_last_path, map_location=device, weights_only=False)
+        compat_ok, compat_msg = validate_checkpoint_compatibility(
+            ckpt,
+            expected_classes=classes,
+            expected_label_config=active_label_config,
+            expected_model_version=model_version,
+        )
+        if not compat_ok:
+            raise ValueError(f"CodeBERT incompatible checkpoint at {ckpt_last_path}: {compat_msg}")
         model.load_state_dict(ckpt["model_state"])
         optimizer.load_state_dict(ckpt["optimizer_state"])
         scheduler.load_state_dict(ckpt["scheduler_state"])
         if use_scaler and ckpt.get("scaler_state"):
             grad_scaler.load_state_dict(ckpt["scaler_state"])
+        restore_random_state(ckpt.get("random_state"))
         start_epoch = int(ckpt.get("epoch", 0))
         resume_chunk = int(ckpt.get("next_chunk", 0))
+        global_step = int(ckpt.get("global_step", 0))
         best_val_f1 = float(ckpt.get("best_val_f1", -1.0))
         no_improve_epochs = int(ckpt.get("no_improve_epochs", 0))
         epoch_history = list(ckpt.get("epoch_history", []))
         print(
-            f"CodeBERT | resumed from epoch {start_epoch}/{epochs}, chunk {resume_chunk} "
-            f"(best_val_f1={best_val_f1:.4f})",
+            f"CodeBERT | resumed from epoch {start_epoch}/{epochs}, chunk {resume_chunk}, "
+            f"global_step={global_step} (best_val_f1={best_val_f1:.4f})",
             flush=True,
         )
 
@@ -614,7 +844,20 @@ def train_codebert(
             infer_s,
         )
 
+    avg_epoch_sec = 0.0
     for epoch in range(start_epoch, epochs):
+        if model_deadline is not None:
+            remaining_sec = model_deadline - time.monotonic()
+            needed_sec = (avg_epoch_sec + 120.0) if avg_epoch_sec > 0 else 120.0
+            if remaining_sec < needed_sec and epoch > start_epoch:
+                stop_reason = "time_budget_reached"
+                print(
+                    f"CodeBERT | stopping safely before epoch {epoch + 1}/{epochs} "
+                    f"(remaining={remaining_sec:.1f}s < needed={needed_sec:.1f}s)",
+                    flush=True,
+                )
+                break
+        epoch_t0 = time.perf_counter()
         model.train()
         total_loss = 0.0
         batch_count = 0
@@ -754,43 +997,73 @@ def train_codebert(
                     )
 
         train_loss = total_loss / max(1, batch_count)
-        val_loss, val_acc, val_f1, _, _ = _eval_codebert_chunked(val_indices)
+        global_step += max(1, batch_count // accum)
+        val_loss, val_acc, val_f1, val_preds, val_infer_sec = _eval_codebert_chunked(val_indices)
+        val_true = [examples[i]["label"] for i in val_indices]
+        val_cm = confusion_matrix(val_true, val_preds, labels=classes)
+        val_cls_rep = classification_report(val_true, val_preds, labels=classes, output_dict=True, zero_division=0)
+        val_pred_dist = compute_prediction_distribution(val_preds, classes)
+        val_warnings = check_low_recall_warnings(val_cls_rep, classes)
+        epoch_sec = time.perf_counter() - epoch_t0
+        avg_epoch_sec = epoch_sec if avg_epoch_sec <= 0 else (0.6 * epoch_sec + 0.4 * avg_epoch_sec)
         epoch_record = {
             "epoch": epoch + 1,
             "train_loss": round(train_loss, 4),
             "val_loss": round(val_loss, 4),
             "val_accuracy": round(val_acc, 4),
             "val_macro_f1": round(val_f1, 4),
+            "val_pred_distribution": val_pred_dist,
+            "val_low_recall_warnings": val_warnings,
+            "val_per_class": {
+                c: {
+                    "precision": round(float(val_cls_rep.get(c, {}).get("precision", 0.0)), 4),
+                    "recall": round(float(val_cls_rep.get(c, {}).get("recall", 0.0)), 4),
+                    "f1": round(float(val_cls_rep.get(c, {}).get("f1-score", 0.0)), 4),
+                }
+                for c in classes
+            },
+            "epoch_sec": round(epoch_sec, 2),
+            "val_sec": round(val_infer_sec, 2),
         }
         epoch_history.append(epoch_record)
         print(
             f"CodeBERT | Epoch {epoch + 1}/{epochs} summary | "
             f"train_loss={train_loss:.4f} | val_loss={val_loss:.4f} | "
-            f"val_acc={val_acc:.4f} | val_macro_f1={val_f1:.4f}",
+            f"val_acc={val_acc:.4f} | val_macro_f1={val_f1:.4f} | time={epoch_sec:.1f}s",
             flush=True,
         )
+        print(f"CodeBERT | Val CM (labels={classes}):\n{val_cm}", flush=True)
+        for w in val_warnings:
+            print(f"CodeBERT | {w}", flush=True)
         if val_f1 > best_val_f1:
             best_val_f1 = val_f1
-            torch.save({k: v.detach().cpu() for k, v in model.state_dict().items()}, ckpt_best_path)
+            _atomic_torch_save({k: v.detach().cpu() for k, v in model.state_dict().items()}, ckpt_best_path)
             no_improve_epochs = 0
         else:
             no_improve_epochs += 1
 
-        torch.save(
+        _atomic_torch_save(
             {
                 "epoch": epoch + 1,
                 "next_chunk": 0,
+                "global_step": global_step,
                 "model_state": {k: v.detach().cpu() for k, v in model.state_dict().items()},
                 "optimizer_state": optimizer.state_dict(),
                 "scheduler_state": scheduler.state_dict(),
                 "scaler_state": grad_scaler.state_dict() if use_scaler else None,
                 "best_val_f1": best_val_f1,
                 "no_improve_epochs": no_improve_epochs,
+                "early_stopping_state": {"patience": early_stopping_patience, "no_improve_epochs": no_improve_epochs},
+                "random_state": capture_random_state(),
+                "classes": classes,
+                "label_config": active_label_config,
+                "model_version": model_version,
                 "epoch_history": epoch_history,
             },
             ckpt_last_path,
         )
         if early_stopping_patience > 0 and no_improve_epochs >= early_stopping_patience:
+            stop_reason = "early_stopping"
             print(
                 f"CodeBERT | Early stopping at epoch {epoch + 1} (no val_macro_f1 improvement for {no_improve_epochs} epochs)",
                 flush=True,
@@ -843,6 +1116,7 @@ def train_codebert(
         "input_mode": input_mode,
         "use_static_features": use_static_features,
         "pooling": pooling if use_static_features else "cls_hf_head",
+        "stop_reason": stop_reason,
         "training_time_sec": training_time_sec,
         "inference_time_sec": round(infer_sec, 4),
         "peak_cuda_memory_mb": peak_cuda_mb,
@@ -905,14 +1179,21 @@ def train_astnn(
     batch_size: int,
     use_class_weights: bool = False,
     use_static_features: bool = False,
+    early_stopping_patience: int = 2,
+    seed: int = 42,
     extra_metadata: dict[str, Any] | None = None,
     disk_dataset: DiskBackedCodeNetDataset | None = None,
     resume: bool = True,
     force: bool = False,
     chunk_size: int = 20000,
+    time_budget_sec: float = 0.0,
 ) -> dict[str, Any]:
     model_dir = output_dir / "astnn"
     model_dir.mkdir(parents=True, exist_ok=True)
+    stop_reason = "completed_epochs"
+    if extra_metadata and "stratified_sampling" in extra_metadata:
+        np.save(model_dir / "selected_train_indices.npy", np.asarray(train_indices, dtype=np.int64))
+        np.save(model_dir / "selected_val_indices.npy", np.asarray(val_indices, dtype=np.int64))
     metrics_file = model_dir / "metrics.json"
     if not force and resume and metrics_file.is_file():
         print(f"ASTNN | skipping (already completed): {metrics_file}", flush=True)
@@ -920,40 +1201,51 @@ def train_astnn(
 
     print("ASTNN | initializing tree-sitter-cpp parser and AST vocabulary...", flush=True)
     parser = create_cpp_parser()
-    ast_chunk_size = max(1, min(int(chunk_size), 20000))
+    ast_chunk_size = max(1, min(int(chunk_size), 50000))
 
     if disk_dataset is not None:
-        vocab_sample_limit = min(len(train_indices), 100000)
-        vocab_indices = (
-            train_indices
-            if len(train_indices) <= vocab_sample_limit
-            else random.Random(42).sample(train_indices, vocab_sample_limit)
-        )
-        vocab_counts: Counter[str] = Counter()
-        for start in range(0, len(vocab_indices), 5000):
-            chunk_codes = [disk_dataset.get_code(i) for i in vocab_indices[start : start + 5000]]
-            for seq in extract_ast_token_sequences(chunk_codes, parser):
-                vocab_counts.update(seq)
-            del chunk_codes
-        vocabulary = {
-            token: idx
-            for idx, token in enumerate(sorted({ASTNN_UNKNOWN_TOKEN, *vocab_counts.keys()}))
-        }
-        del vocab_counts, vocab_indices
-        _release_memory(device)
-        print(f"ASTNN | vocabulary size={len(vocabulary)} (min_count=1, <UNK>={ASTNN_UNKNOWN_TOKEN})", flush=True)
+        ckpt_last_path = model_dir / "checkpoint_last.pt"
+        ckpt_best_path = model_dir / "checkpoint_best.pt"
+        resuming_ckpt: dict[str, Any] | None = None
+        if resume and not force and ckpt_last_path.is_file():
+            resuming_ckpt = torch.load(ckpt_last_path, map_location=device, weights_only=False)
 
-        print("ASTNN | pretraining Word2Vec embeddings on C++ AST node sequences...", flush=True)
-        w2v_sample_indices = (
-            train_indices[:50000]
-            if len(train_indices) <= 50000
-            else random.Random(42).sample(train_indices, 50000)
-        )
-        w2v_codes = [disk_dataset.get_code(i) for i in w2v_sample_indices]
-        ast_sequences = extract_ast_token_sequences(w2v_codes, parser)
-        w2v_weights = pretrain_ast_word2vec(ast_sequences, vocabulary, device=device)
-        del w2v_codes, ast_sequences, w2v_sample_indices
-        _release_memory(device)
+        if resuming_ckpt is not None and "vocabulary" in resuming_ckpt:
+            vocabulary = dict(resuming_ckpt["vocabulary"])
+            w2v_weights = None
+            print(f"ASTNN | loaded vocabulary from checkpoint (size={len(vocabulary)})", flush=True)
+        else:
+            vocab_sample_limit = min(len(train_indices), 100000)
+            vocab_indices = (
+                train_indices
+                if len(train_indices) <= vocab_sample_limit
+                else random.Random(seed).sample(train_indices, vocab_sample_limit)
+            )
+            vocab_counts: Counter[str] = Counter()
+            for start in range(0, len(vocab_indices), 5000):
+                chunk_codes = [disk_dataset.get_code(i) for i in vocab_indices[start : start + 5000]]
+                for seq in extract_ast_token_sequences(chunk_codes, parser):
+                    vocab_counts.update(seq)
+                del chunk_codes
+            vocabulary = {
+                token: idx
+                for idx, token in enumerate(sorted({ASTNN_UNKNOWN_TOKEN, *vocab_counts.keys()}))
+            }
+            del vocab_counts, vocab_indices
+            _release_memory(device)
+            print(f"ASTNN | vocabulary size={len(vocabulary)} (min_count=1, <UNK>={ASTNN_UNKNOWN_TOKEN})", flush=True)
+
+            print("ASTNN | pretraining Word2Vec embeddings on C++ AST node sequences...", flush=True)
+            w2v_sample_indices = (
+                train_indices[:10000]
+                if len(train_indices) <= 10000
+                else random.Random(seed).sample(train_indices, 10000)
+            )
+            w2v_codes = [disk_dataset.get_code(i) for i in w2v_sample_indices]
+            ast_sequences = extract_ast_token_sequences(w2v_codes, parser)
+            w2v_weights = pretrain_ast_word2vec(ast_sequences, vocabulary, device=device, seed=seed)
+            del w2v_codes, ast_sequences, w2v_sample_indices
+            _release_memory(device)
 
         raw_static = disk_dataset.static_features
         feature_scaler: StaticFeatureScaler | None = None
@@ -985,59 +1277,125 @@ def train_astnn(
             torch.cuda.reset_peak_memory_stats(device)
         train_start = time.perf_counter()
 
-        ckpt_last_path = model_dir / "checkpoint_last.pt"
-        ckpt_best_path = model_dir / "checkpoint_best.pt"
         start_epoch = 0
         resume_chunk = 0
         best_val_f1 = -1.0
+        epochs_without_improvement = 0
         epoch_history: list[dict[str, Any]] = []
-        if resume and not force and ckpt_last_path.is_file():
-            ckpt = torch.load(ckpt_last_path, map_location=device, weights_only=False)
-            model.load_state_dict(ckpt["model_state"])
-            optimizer.load_state_dict(ckpt["optimizer_state"])
-            scheduler.load_state_dict(ckpt["scheduler_state"])
-            start_epoch = int(ckpt.get("epoch", 0))
-            resume_chunk = int(ckpt.get("next_chunk", 0))
-            best_val_f1 = float(ckpt.get("best_val_f1", -1.0))
-            epoch_history = list(ckpt.get("epoch_history", []))
+        if resuming_ckpt is not None:
+            model.load_state_dict(resuming_ckpt["model_state"])
+            optimizer.load_state_dict(resuming_ckpt["optimizer_state"])
+            scheduler.load_state_dict(resuming_ckpt["scheduler_state"])
+            start_epoch = int(resuming_ckpt.get("epoch", 0))
+            resume_chunk = int(resuming_ckpt.get("next_chunk", 0))
+            best_val_f1 = float(resuming_ckpt.get("best_val_f1", -1.0))
+            epochs_without_improvement = int(resuming_ckpt.get("epochs_without_improvement", 0))
+            epoch_history = list(resuming_ckpt.get("epoch_history", []))
+            if "rng_state" in resuming_ckpt:
+                rng_st = resuming_ckpt["rng_state"]
+                if "python" in rng_st:
+                    random.setstate(rng_st["python"])
+                if "numpy" in rng_st:
+                    np.random.set_state(rng_st["numpy"])
+                if "torch" in rng_st:
+                    torch.set_rng_state(rng_st["torch"].cpu())
             print(
                 f"ASTNN | resumed from epoch {start_epoch}/{epochs}, chunk {resume_chunk} "
-                f"(best_val_f1={best_val_f1:.4f})",
+                f"(best_val_f1={best_val_f1:.4f}, no_improve={epochs_without_improvement})",
                 flush=True,
             )
+            del resuming_ckpt
 
-        def _build_chunk_ast_loader(c_idx: list[int], shuffle_flag: bool) -> tuple[DataLoader[dict[str, Any]] | None, list[str]]:
+        ast_cache = _ASTDiskCache(
+            model_dir / "ast_cache",
+            len(disk_dataset),
+            signature={
+                "format": "flat_int32_v2",
+                "vocab_size": len(vocabulary),
+                "num_samples": len(disk_dataset),
+                "seed": seed,
+                "train_count": len(train_indices),
+            },
+        )
+        dataset_config_meta = {
+            "label_config": (extra_metadata or {}).get("label_config", "legacy"),
+            "eval_mode": (extra_metadata or {}).get("eval_mode", "unseen_problem"),
+            "balance_strategy": (extra_metadata or {}).get("balance_strategy", "none"),
+            "train_count": len(train_indices),
+            "val_count": len(val_indices),
+            "test_count": len(test_indices),
+            "use_static_features": use_static_features,
+            "batch_size": batch_size,
+            "seed": seed,
+        }
+
+        def _checkpoint_payload(ep: int, nxt_chunk: int) -> dict[str, Any]:
+            return {
+                "epoch": ep,
+                "next_chunk": nxt_chunk,
+                "model_state": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                "optimizer_state": optimizer.state_dict(),
+                "scheduler_state": scheduler.state_dict(),
+                "best_val_f1": best_val_f1,
+                "epochs_without_improvement": epochs_without_improvement,
+                "epoch_history": epoch_history,
+                "vocabulary": vocabulary,
+                "classes": classes,
+                "dataset_config": dataset_config_meta,
+                "rng_state": {
+                    "python": random.getstate(),
+                    "numpy": np.random.get_state(),
+                    "torch": torch.get_rng_state(),
+                },
+            }
+
+        def _build_chunk_ast_loader(
+            c_idx: list[int],
+            shuffle_flag: bool,
+            *,
+            use_cache: bool = True,
+            eval_batch_size: int | None = None,
+        ) -> tuple[DataLoader[dict[str, Any]] | None, list[str]]:
             c_trees: list[list[Any]] = []
             c_kept_pos: list[int] = []
             c_labels: list[int] = []
             c_true_lbls: list[str] = []
             for i in c_idx:
-                trees = encode_ast(disk_dataset.get_code(i), vocabulary, parser, allow_empty=True)
+                if use_cache and ast_cache.has(i):
+                    trees = ast_cache.get(i)
+                else:
+                    trees = encode_ast(disk_dataset.get_code(i), vocabulary, parser, allow_empty=True)
+                    if use_cache:
+                        ast_cache.put(i, trees)
                 if len(trees) > 0:
                     c_trees.append(trees)
                     c_kept_pos.append(i)
                     lbl = examples[i]["label"]
                     c_labels.append(label_ids[lbl])
                     c_true_lbls.append(lbl)
+            if use_cache and ast_cache._dirty:
+                ast_cache.flush_index()
             if not c_trees:
                 return None, []
             arr = np.asarray(raw_static[c_kept_pos], dtype=np.float32)
             c_static = feature_scaler.transform(arr) if (use_static_features and feature_scaler is not None) else arr
             ds = ASTNNDataset(c_trees, c_static, c_labels)
-            loader = DataLoader(ds, batch_size=batch_size, shuffle=shuffle_flag, collate_fn=collate_astnn_batch, pin_memory=pin_mem)
+            bs = eval_batch_size or batch_size
+            loader = DataLoader(ds, batch_size=bs, shuffle=shuffle_flag, collate_fn=collate_astnn_batch, pin_memory=False)
             return loader, c_true_lbls
 
-        def _eval_astnn_chunked(idxs: list[int]) -> tuple[float, float, float, list[str], float, list[str]]:
+        def _eval_astnn_chunked(idxs: list[int], *, use_cache: bool = True) -> tuple[float, float, float, list[str], float, list[str]]:
             model.eval()
             total_l = 0.0
             b_cnt = 0
             preds: list[str] = []
             true_lbls: list[str] = []
             t0 = time.perf_counter()
+            eval_bs = max(batch_size, min(batch_size * 2, 256))
             with torch.no_grad():
                 for c_start in range(0, len(idxs), ast_chunk_size):
                     c_idx = idxs[c_start : c_start + ast_chunk_size]
-                    c_loader, c_true = _build_chunk_ast_loader(c_idx, False)
+                    c_loader, c_true = _build_chunk_ast_loader(c_idx, False, use_cache=use_cache, eval_batch_size=eval_bs)
                     if c_loader is None:
                         continue
                     true_lbls.extend(c_true)
@@ -1061,21 +1419,43 @@ def train_astnn(
                 true_lbls,
             )
 
+        model_deadline = (time.monotonic() + time_budget_sec) if time_budget_sec > 0 else None
+        active_label_config = str((extra_metadata or {}).get("label_config", "legacy"))
+        stop_reason = "completed_epochs"
+        avg_epoch_sec = 0.0
+        total_train_samples_seen = 0
         for epoch in range(start_epoch, epochs):
+            if model_deadline is not None:
+                remaining_sec = model_deadline - time.monotonic()
+                needed_sec = (avg_epoch_sec + 120.0) if avg_epoch_sec > 0 else 120.0
+                if remaining_sec < needed_sec and epoch > start_epoch:
+                    stop_reason = "time_budget_reached"
+                    print(
+                        f"ASTNN | stopping safely before epoch {epoch + 1}/{epochs} "
+                        f"(remaining={remaining_sec:.1f}s < needed={needed_sec:.1f}s)",
+                        flush=True,
+                    )
+                    break
+            epoch_t0 = time.perf_counter()
             model.train()
             total_loss = 0.0
             batch_count = 0
             processed = 0
             epoch_order = train_indices.copy()
-            random.Random(42 + epoch).shuffle(epoch_order)
+            random.Random(seed + epoch).shuffle(epoch_order)
             total_chunks = max(1, (len(epoch_order) + ast_chunk_size - 1) // ast_chunk_size)
 
             for chunk_num, c_start in enumerate(range(0, len(epoch_order), ast_chunk_size)):
                 if epoch == start_epoch and chunk_num < resume_chunk:
                     processed += min(ast_chunk_size, len(epoch_order) - c_start)
                     continue
-                c_idx = epoch_order[c_start : c_start + ast_chunk_size]
-                c_loader, _ = _build_chunk_ast_loader(c_idx, False)
+                c_idx = _bucket_chunk_by_length(
+                    disk_dataset,
+                    epoch_order[c_start : c_start + ast_chunk_size],
+                    batch_size,
+                    seed=seed + epoch * 1000 + chunk_num,
+                )
+                c_loader, _ = _build_chunk_ast_loader(c_idx, False, use_cache=True)
                 if c_loader is not None:
                     progress_interval = max(1, len(c_loader) // 5)
                     for step_idx, batch in enumerate(c_loader, start=1):
@@ -1090,31 +1470,22 @@ def train_astnn(
                         total_loss += float(loss.detach())
                         batch_count += 1
                         processed += targets.size(0)
+                        total_train_samples_seen += targets.size(0)
                         if step_idx % progress_interval == 0 or step_idx == len(c_loader):
+                            elapsed = max(1e-6, time.perf_counter() - train_start)
                             print(
                                 f"ASTNN | epoch {epoch + 1}/{epochs} | chunk {chunk_num + 1}/{total_chunks} | "
                                 f"train {processed}/{len(train_indices)} ({processed / len(train_indices):.1%}) | "
-                                f"loss={total_loss / batch_count:.4f}",
+                                f"loss={total_loss / batch_count:.4f} | {total_train_samples_seen / elapsed:.1f} samples/s",
                                 flush=True,
                             )
                 del c_loader
                 _release_memory(device)
-                torch.save(
-                    {
-                        "epoch": epoch,
-                        "next_chunk": chunk_num + 1,
-                        "model_state": {k: v.detach().cpu() for k, v in model.state_dict().items()},
-                        "optimizer_state": optimizer.state_dict(),
-                        "scheduler_state": scheduler.state_dict(),
-                        "best_val_f1": best_val_f1,
-                        "epoch_history": epoch_history,
-                    },
-                    ckpt_last_path,
-                )
+                _atomic_torch_save(_checkpoint_payload(epoch, chunk_num + 1), ckpt_last_path)
             resume_chunk = 0
 
             train_loss = total_loss / max(1, batch_count)
-            val_loss, val_acc, val_f1, _, _, _ = _eval_astnn_chunked(val_indices)
+            val_loss, val_acc, val_f1, _, val_sec, _ = _eval_astnn_chunked(val_indices, use_cache=True)
             scheduler.step(val_f1)
             epoch_record = {
                 "epoch": epoch + 1,
@@ -1122,6 +1493,7 @@ def train_astnn(
                 "val_loss": round(val_loss, 4),
                 "val_accuracy": round(val_acc, 4),
                 "val_macro_f1": round(val_f1, 4),
+                "val_sec": round(val_sec, 2),
                 "lr": optimizer.param_groups[0]["lr"],
             }
             epoch_history.append(epoch_record)
@@ -1132,34 +1504,37 @@ def train_astnn(
                 f"lr={optimizer.param_groups[0]['lr']:.6f}",
                 flush=True,
             )
-            if val_f1 >= best_val_f1:
+            if val_f1 > best_val_f1:
                 best_val_f1 = val_f1
-                torch.save({k: v.detach().cpu() for k, v in model.state_dict().items()}, ckpt_best_path)
+                epochs_without_improvement = 0
+                _atomic_torch_save({k: v.detach().cpu() for k, v in model.state_dict().items()}, ckpt_best_path)
+            else:
+                epochs_without_improvement += 1
 
-            torch.save(
-                {
-                    "epoch": epoch + 1,
-                    "next_chunk": 0,
-                    "model_state": {k: v.detach().cpu() for k, v in model.state_dict().items()},
-                    "optimizer_state": optimizer.state_dict(),
-                    "scheduler_state": scheduler.state_dict(),
-                    "best_val_f1": best_val_f1,
-                    "epoch_history": epoch_history,
-                },
-                ckpt_last_path,
-            )
+            _atomic_torch_save(_checkpoint_payload(epoch + 1, 0), ckpt_last_path)
+            epoch_sec = time.perf_counter() - epoch_t0
+            avg_epoch_sec = epoch_sec if avg_epoch_sec <= 0 else (0.6 * epoch_sec + 0.4 * avg_epoch_sec)
+            if early_stopping_patience > 0 and epochs_without_improvement >= early_stopping_patience:
+                stop_reason = "early_stopping"
+                print(
+                    f"ASTNN | early stopping triggered at epoch {epoch + 1} "
+                    f"(no improvement for {epochs_without_improvement} epochs, best_val_f1={best_val_f1:.4f})",
+                    flush=True,
+                )
+                break
 
         training_time_sec = round(time.perf_counter() - train_start, 3)
+        ast_cache.close()
         if ckpt_best_path.is_file():
             model.load_state_dict(torch.load(ckpt_best_path, map_location=device, weights_only=True))
 
-        _, _, _, predictions, infer_sec, test_true = _eval_astnn_chunked(test_indices)
+        _, _, _, predictions, infer_sec, test_true = _eval_astnn_chunked(test_indices, use_cache=False)
         peak_cuda_mb = (
             round(torch.cuda.max_memory_allocated(device) / (1024 * 1024), 2)
             if device.type == "cuda"
             else 0.0
         )
-        torch.save(model.state_dict(), model_dir / "model.pt")
+        _atomic_torch_save(model.state_dict(), model_dir / "model.pt")
     else:
         train_codes = [examples[i]["code"] for i in train_indices]
         vocabulary = build_ast_vocabulary(train_codes, parser, min_count=1)
@@ -1222,10 +1597,9 @@ def train_astnn(
             [label_ids[examples[i]["label"]] for i in valid_test],
         )
 
-        pin_mem = device.type == "cuda"
-        train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, collate_fn=collate_astnn_batch, pin_memory=pin_mem)
-        val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, collate_fn=collate_astnn_batch, pin_memory=pin_mem)
-        test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False, collate_fn=collate_astnn_batch, pin_memory=pin_mem)
+        train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, collate_fn=collate_astnn_batch, pin_memory=False)
+        val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, collate_fn=collate_astnn_batch, pin_memory=False)
+        test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False, collate_fn=collate_astnn_batch, pin_memory=False)
 
         model = ASTNNClassifier(
             len(vocabulary),
@@ -1363,12 +1737,23 @@ def train_astnn(
         )
     (model_dir / "model.json").write_text(json.dumps(model_meta, indent=2), encoding="utf-8")
 
+    weighted_f1 = round(
+        f1_score(test_true, predictions, labels=classes, average="weighted", zero_division=0),
+        4,
+    )
+    total_eval_samples = len(test_true)
     merged_meta = {
         **(extra_metadata or {}),
         "model_version": model_version,
         "use_static_features": use_static_features,
+        "stop_reason": stop_reason,
+        "train_count": len(train_indices),
+        "val_count": len(val_indices),
+        "test_count": total_eval_samples,
+        "weighted_f1": weighted_f1,
         "training_time_sec": training_time_sec,
         "inference_time_sec": round(infer_sec, 4),
+        "eval_throughput_samples_per_sec": round(total_eval_samples / max(1e-6, infer_sec), 2),
         "peak_cuda_memory_mb": peak_cuda_mb,
     }
     metrics = _print_and_build_report(
@@ -1413,9 +1798,9 @@ def main(default_model: str | None = None) -> None:
         parser.add_argument("--codebert-lr", type=float, default=2e-5)
         parser.add_argument("--pooling", choices=list(VALID_POOLING_MODES), default="mean")
         parser.add_argument("--input-mode", choices=["legacy", *VALID_INPUT_MODES], default="legacy")
-        parser.add_argument("--early-stopping-patience", type=int, default=2)
         parser.add_argument("--grad-accum-steps", type=int, default=1)
         parser.add_argument("--gradient-checkpointing", action="store_true")
+    parser.add_argument("--early-stopping-patience", type=int, default=2)
     parser.add_argument(
         "--use-static-features",
         action="store_true",
@@ -1426,6 +1811,18 @@ def main(default_model: str | None = None) -> None:
         type=int,
         default=0,
         help="Optional deterministic cap on total examples loaded (0 = all); useful for controlled ablations.",
+    )
+    parser.add_argument(
+        "--max-train-samples",
+        type=int,
+        default=0,
+        help="Optional stratified cap on train split indices after splitting (preserves val/test splits).",
+    )
+    parser.add_argument(
+        "--max-val-samples",
+        type=int,
+        default=0,
+        help="Optional stratified cap on val split indices after splitting (preserves test split).",
     )
     parser.add_argument("--device", default=None, help="Defaults to CUDA when available, otherwise CPU")
     parser.add_argument("--seed", type=int, default=42)
@@ -1469,6 +1866,12 @@ def main(default_model: str | None = None) -> None:
         type=int,
         default=50000,
         help="Number of samples per chunk when streaming from disk cache (default: 50000)",
+    )
+    parser.add_argument(
+        "--time-budget-sec",
+        type=float,
+        default=0.0,
+        help="Optional wall-clock budget in seconds for this model (0 means unlimited)",
     )
     args = parser.parse_args()
     if args.epochs < 1 or args.batch_size < 1 or args.chunk_size < 1:
@@ -1529,36 +1932,90 @@ def main(default_model: str | None = None) -> None:
         chosen = sorted(rng.sample(range(len(examples)), args.max_samples))
         examples = [examples[i] for i in chosen]
         print(f"Deterministically sampled {len(examples)} examples (--max-samples {args.max_samples})", flush=True)
+
+    kept_indices, classes, label_filter_stats = filter_indices_by_label_config(
+        examples, label_config=resolved_config
+    )
+    kept_counts = label_filter_stats.get("distribution", {})
+    if len(kept_counts) < 2 or min(kept_counts.values(), default=0) < 2:
+        if disk_dataset is not None:
+            disk_dataset.close()
+        parser.error(
+            f"Filtered dataset needs at least 2 labels with >=2 samples each. Got: {kept_counts}"
+        )
+    if resolved_config:
+        print(
+            f"Dataset filter | label_config='{resolved_config}' kept {len(kept_indices)}/{len(examples)} "
+            f"samples | dropped={label_filter_stats.get('dropped_by_label', {})}",
+            flush=True,
+        )
+
     raw_train_idx, val_idx, test_idx, split_name = split_dataset_indices(
         examples,
         val_size=args.val_size,
         test_size=args.test_size,
         seed=args.seed,
         eval_mode=args.eval_mode,
+        subset_indices=kept_indices,
     )
+    stratified_meta: dict[str, Any] = {}
+    if args.max_train_samples > 0 and len(raw_train_idx) > args.max_train_samples:
+        raw_train_idx, tr_before, tr_after = _stratified_sample_indices(
+            raw_train_idx, examples, args.max_train_samples, args.seed
+        )
+        stratified_meta["train_sampling"] = {
+            "target_max": args.max_train_samples,
+            "seed": args.seed,
+            "before": tr_before,
+            "after": tr_after,
+            "selected_count": len(raw_train_idx),
+        }
+        print(
+            f"Stratified train sampling: {sum(tr_before.values())} -> {len(raw_train_idx)} "
+            f"(before={tr_before}, after={tr_after})",
+            flush=True,
+        )
+    if args.max_val_samples > 0 and len(val_idx) > args.max_val_samples:
+        val_idx, val_before, val_after = _stratified_sample_indices(
+            val_idx, examples, args.max_val_samples, args.seed + 1
+        )
+        stratified_meta["val_sampling"] = {
+            "target_max": args.max_val_samples,
+            "seed": args.seed + 1,
+            "before": val_before,
+            "after": val_after,
+            "selected_count": len(val_idx),
+        }
+        print(
+            f"Stratified val sampling: {sum(val_before.values())} -> {len(val_idx)} "
+            f"(before={val_before}, after={val_after})",
+            flush=True,
+        )
     dist_before = compute_label_distribution(raw_train_idx, examples)
     train_idx = balance_train_indices(
         raw_train_idx, examples, seed=args.seed, strategy=args.balance_strategy
     )
     dist_after = compute_label_distribution(train_idx, examples)
     split_summary = summarize_split(examples, raw_train_idx, val_idx, test_idx, split_name)
-    classes = sorted({sample["label"] for sample in examples})
     args.output_dir.mkdir(parents=True, exist_ok=True)
     extra_meta: dict[str, Any] = {
         "label_config": resolved_config or "legacy",
+        "label_filter_stats": label_filter_stats,
         "eval_mode": args.eval_mode,
         "balance_strategy": args.balance_strategy,
         "split": split_name,
         "split_summary": split_summary,
         "distribution_before_sampling": dist_before,
         "distribution_after_sampling": dist_after,
+        **({"stratified_sampling": stratified_meta} if stratified_meta else {}),
     }
     report: dict[str, Any] = {
         "dataset": str(args.dataset),
         "label_config": resolved_config or "legacy",
+        "label_filter_stats": label_filter_stats,
         "eval_mode": args.eval_mode,
         "balance_strategy": args.balance_strategy,
-        "sample_count": len(examples),
+        "sample_count": len(kept_indices),
         "train_count": len(train_idx),
         "raw_train_count": len(raw_train_idx),
         "val_count": len(val_idx),
@@ -1573,12 +2030,25 @@ def main(default_model: str | None = None) -> None:
     }
     print(
         f"Dataset ({split_name} | config={resolved_config or 'legacy'} | balance={args.balance_strategy}): "
-        f"total={len(examples)} | train={len(train_idx)} (from {len(raw_train_idx)}) | "
+        f"kept={len(kept_indices)}/{len(examples)} | train={len(train_idx)} (from {len(raw_train_idx)}) | "
         f"val={len(val_idx)} | test={len(test_idx)} | labels={classes}",
         flush=True,
     )
 
     use_cw = args.balance_strategy == "class_weight"
+    cw_map = (
+        compute_inv_sqrt_class_weights([examples[i]["label"] for i in train_idx], classes)
+        if use_cw
+        else None
+    )
+    if cw_map is not None:
+        extra_meta["class_weight_formula"] = "inv_sqrt_freq_mean1"
+        extra_meta["class_weights"] = {k: round(v, 6) for k, v in cw_map.items()}
+        report["class_weight_formula"] = "inv_sqrt_freq_mean1"
+        report["class_weights"] = extra_meta["class_weights"]
+    else:
+        extra_meta["class_weight_formula"] = "none"
+        report["class_weight_formula"] = "none"
     pooling = getattr(args, "pooling", "mean")
     input_mode = getattr(args, "input_mode", "legacy")
     patience = getattr(args, "early_stopping_patience", 2)
@@ -1598,16 +2068,19 @@ def main(default_model: str | None = None) -> None:
             resume=resume_flag,
             force=args.force,
             chunk_size=args.chunk_size,
+            time_budget_sec=float(args.time_budget_sec),
         ),
         "astnn": lambda: train_astnn(
             examples, train_idx, val_idx, test_idx, classes, args.output_dir,
             device, args.epochs, args.batch_size,
             use_class_weights=use_cw, use_static_features=args.use_static_features,
+            early_stopping_patience=patience, seed=args.seed,
             extra_metadata=extra_meta,
             disk_dataset=disk_dataset,
             resume=resume_flag,
             force=args.force,
             chunk_size=args.chunk_size,
+            time_budget_sec=float(args.time_budget_sec),
         ),
     }
     model_selection = default_model or args.model

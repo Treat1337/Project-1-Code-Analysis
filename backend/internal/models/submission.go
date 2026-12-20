@@ -28,10 +28,15 @@ type Submission struct {
 	CurrentLabel     string          `json:"current_label"`
 	LabelSource      string          `json:"label_source"`
 	LabelUpdatedAt   *string         `json:"label_updated_at,omitempty"`
-	ModelPredictions json.RawMessage `json:"model_predictions"`
-	OwenLabel        string          `json:"owen_label,omitempty"`
-	OwenStatus       string          `json:"owen_status"`
-	OwenUpdatedAt    *string         `json:"owen_updated_at,omitempty"`
-	OwenResult       json.RawMessage `json:"owen_result,omitempty"`
-	CreatedAt        time.Time       `json:"created_at"`
+	ModelPredictions     json.RawMessage `json:"model_predictions"`
+	OwenLabel            string          `json:"owen_label,omitempty"`
+	OwenPrediction       string          `json:"owen_prediction,omitempty"`
+	OwenStatus           string          `json:"owen_status"`
+	OwenAnalysisStatus   string          `json:"owen_analysis_status,omitempty"`
+	OwenEvidenceSummary  string          `json:"owen_evidence_summary,omitempty"`
+	FinalDiagnosticLabel string          `json:"final_diagnostic_label,omitempty"`
+	HideModelPredictions bool            `json:"hide_model_predictions,omitempty"`
+	OwenUpdatedAt        *string         `json:"owen_updated_at,omitempty"`
+	OwenResult           json.RawMessage `json:"owen_result,omitempty"`
+	CreatedAt            time.Time       `json:"created_at"`
 }

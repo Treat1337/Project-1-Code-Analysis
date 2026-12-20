@@ -183,6 +183,8 @@ class ApiRunRequest(BaseModel):
     custom_input: str = ""
     expected_output: Optional[str] = None
     run_all: bool = False
+    time_limit_ms: Optional[int] = Field(default=None, ge=1, le=60000)
+    memory_limit_kb: Optional[int] = Field(default=None, ge=1024, le=4194304)
 
 
 class ApiAiRequest(BaseModel):

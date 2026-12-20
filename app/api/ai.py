@@ -130,7 +130,14 @@ def _predict_single_model(request: ClassifyRequest, model_name: str) -> dict[str
                 }
             else:
                 clean_label = raw_label.strip()
-                if clean_label not in PRIMARY_LABELS:
+                if supported_labels and clean_label not in supported_labels and clean_label.lower() not in {lbl.lower() for lbl in supported_labels}:
+                    result = {
+                        "available": False,
+                        "reason": f"Model returned label {raw_label!r} outside its supported_labels {supported_labels}",
+                        "supported_labels": supported_labels,
+                        "model_version": version,
+                    }
+                elif clean_label not in PRIMARY_LABELS:
                     from app.services.taxonomy import get_valid_label_ids
                     valid_taxonomy = get_valid_label_ids(active_only=True)
                     if clean_label.upper() not in valid_taxonomy:

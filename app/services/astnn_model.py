@@ -74,15 +74,20 @@ def _statement_nodes(root: Any) -> list[Any]:
 
 
 def _collect_node_sequence(node: Any, source: bytes, seq: list[str], budget: list[int]) -> None:
-    if budget[0] <= 0 or node.type == "comment":
-        return
-    budget[0] -= 1
-    if node.child_count == 0:
-        seq.append(_terminal_label(node, source))
-        return
-    seq.append(node.type)
-    for child in node.children:
-        _collect_node_sequence(child, source, seq, budget)
+    """Iteratively collect DFS pre-order AST node tokens within node budget."""
+    stack: list[Any] = [node]
+    while stack and budget[0] > 0:
+        curr = stack.pop()
+        if curr.type == "comment":
+            continue
+        budget[0] -= 1
+        if curr.child_count == 0:
+            seq.append(_terminal_label(curr, source))
+            continue
+        seq.append(curr.type)
+        # Push children in reverse order so left-to-right DFS order is preserved
+        for child in reversed(curr.children):
+            stack.append(child)
 
 
 def extract_ast_token_sequences(codes: list[str], parser: Parser) -> list[list[str]]:
@@ -128,14 +133,17 @@ def pretrain_ast_word2vec(
     negatives: int = 5,
     device: torch.device | None = None,
     seed: int = 42,
+    max_pairs: int = 250_000,
 ) -> Tensor:
     """Pretrain Skip-Gram Word2Vec embeddings on parsed C++ AST node sequences."""
     vocab_size = len(vocabulary)
     unknown_id = vocabulary[ASTNN_UNKNOWN_TOKEN]
     dev = device or torch.device("cpu")
 
+    rng = random.Random(seed)
     pairs_center: list[int] = []
     pairs_ctx: list[int] = []
+    seen_pairs = 0
     for seq in sequences:
         ids = [vocabulary.get(tok, unknown_id) for tok in seq]
         n = len(ids)
@@ -144,21 +152,24 @@ def pretrain_ast_word2vec(
             right = min(n, i + window + 1)
             for j in range(left, right):
                 if j != i:
-                    pairs_center.append(center)
-                    pairs_ctx.append(ids[j])
+                    seen_pairs += 1
+                    if len(pairs_center) < max_pairs:
+                        pairs_center.append(center)
+                        pairs_ctx.append(ids[j])
+                    else:
+                        replace_idx = rng.randrange(seen_pairs)
+                        if replace_idx < max_pairs:
+                            pairs_center[replace_idx] = center
+                            pairs_ctx[replace_idx] = ids[j]
 
     if not pairs_center or vocab_size < 2:
         emb = torch.empty((vocab_size, embedding_size), dtype=torch.float32)
         nn.init.xavier_uniform_(emb)
         return emb
 
-    rng = random.Random(seed)
-    combined = list(zip(pairs_center, pairs_ctx))
-    if len(combined) > 250_000:
-        combined = rng.sample(combined, 250_000)
-
-    centers_t = torch.tensor([c for c, _ in combined], dtype=torch.long, device=dev)
-    contexts_t = torch.tensor([ctx for _, ctx in combined], dtype=torch.long, device=dev)
+    centers_t = torch.tensor(pairs_center, dtype=torch.long, device=dev)
+    contexts_t = torch.tensor(pairs_ctx, dtype=torch.long, device=dev)
+    del pairs_center, pairs_ctx
 
     in_embed = nn.Embedding(vocab_size, embedding_size).to(dev)
     out_embed = nn.Embedding(vocab_size, embedding_size).to(dev)
@@ -211,23 +222,45 @@ def encode_ast(
     source = cleaned.encode("utf-8", errors="replace")
     root = parser.parse(source).root_node
     unknown_id = vocabulary[ASTNN_UNKNOWN_TOKEN]
-    budget = [ASTNN_MAX_NODES]
+    budget = ASTNN_MAX_NODES
 
-    def encode_node(node: Any) -> AstTree:
-        if budget[0] <= 0:
-            return unknown_id, ()
-        budget[0] -= 1
-        label = _terminal_label(node, source) if node.child_count == 0 else node.type
-        children = tuple(
-            encode_node(child) for child in node.children if child.type != "comment"
-        )
-        return vocabulary.get(label, unknown_id), children
+    def encode_node_iterative(start_node: Any) -> AstTree:
+        nonlocal budget
+        # Stack items: (is_exit, node_or_token_id, child_count)
+        stack: list[tuple[bool, Any, int]] = [(False, start_node, 0)]
+        results: list[AstTree] = []
+        while stack:
+            is_exit, payload, child_count = stack.pop()
+            if is_exit:
+                if child_count == 0:
+                    results.append((payload, ()))
+                else:
+                    children = tuple(results[-child_count:])
+                    del results[-child_count:]
+                    results.append((payload, children))
+                continue
+
+            node = payload
+            if budget <= 0:
+                results.append((unknown_id, ()))
+                continue
+            budget -= 1
+            label = _terminal_label(node, source) if node.child_count == 0 else node.type
+            token_id = vocabulary.get(label, unknown_id)
+            non_comment_children = [c for c in node.children if c.type != "comment"]
+            if not non_comment_children:
+                results.append((token_id, ()))
+            else:
+                stack.append((True, token_id, len(non_comment_children)))
+                for child in reversed(non_comment_children):
+                    stack.append((False, child, 0))
+        return results[0]
 
     trees: list[AstTree] = []
     for node in _statement_nodes(root):
-        if budget[0] <= 0:
+        if budget <= 0:
             break
-        trees.append(encode_node(node))
+        trees.append(encode_node_iterative(node))
     if not trees and not allow_empty:
         trees.append((unknown_id, ()))
     return trees
@@ -244,30 +277,174 @@ class ChildSumTreeLSTM(nn.Module):
         self.hidden_size = hidden_size
 
     def encode_tree(self, tree: AstTree) -> tuple[Tensor, Tensor]:
-        token_id, children = tree
-        child_states = [self.encode_tree(child) for child in children]
-        child_h = [state[0] for state in child_states]
-        child_c = [state[1] for state in child_states]
-        embedding = self.embedding.weight[token_id]
-        summed_h = (
-            torch.stack(child_h).sum(dim=0)
-            if child_h
-            else embedding.new_zeros(self.hidden_size)
-        )
-        input_gate, output_gate, update = (
-            self.input_gates(embedding) + self.hidden_gates(summed_h)
-        ).chunk(3, dim=-1)
-        cell = torch.sigmoid(input_gate) * torch.tanh(update)
-        if child_states:
-            forget_gates = torch.stack(
-                [
-                    torch.sigmoid(self.input_forget(embedding) + self.hidden_forget(state[0]))
-                    for state in child_states
-                ]
-            )
-            cell = cell + (forget_gates * torch.stack(child_c)).sum(dim=0)
-        hidden = torch.sigmoid(output_gate) * torch.tanh(cell)
-        return hidden, cell
+        """Iteratively encode a single AST tree into (hidden, cell) tensors."""
+        stack: list[tuple[bool, AstTree]] = [(False, tree)]
+        results: list[tuple[Tensor, Tensor]] = []
+        while stack:
+            is_exit, node = stack.pop()
+            token_id, children = node
+            if is_exit:
+                child_count = len(children)
+                child_states = results[-child_count:]
+                del results[-child_count:]
+                child_h = torch.stack([state[0] for state in child_states])
+                child_c = torch.stack([state[1] for state in child_states])
+                embedding = self.embedding.weight[token_id]
+                summed_h = child_h.sum(dim=0)
+                input_gate, output_gate, update = (
+                    self.input_gates(embedding) + self.hidden_gates(summed_h)
+                ).chunk(3, dim=-1)
+                forget_gates = torch.sigmoid(
+                    self.input_forget(embedding).unsqueeze(0) + self.hidden_forget(child_h)
+                )
+                cell = torch.sigmoid(input_gate) * torch.tanh(update) + (
+                    forget_gates * child_c
+                ).sum(dim=0)
+                hidden = torch.sigmoid(output_gate) * torch.tanh(cell)
+                results.append((hidden, cell))
+            elif not children:
+                embedding = self.embedding.weight[token_id]
+                input_gate, output_gate, update = self.input_gates(embedding).chunk(3, dim=-1)
+                cell = torch.sigmoid(input_gate) * torch.tanh(update)
+                hidden = torch.sigmoid(output_gate) * torch.tanh(cell)
+                results.append((hidden, cell))
+            else:
+                stack.append((True, node))
+                for child in reversed(children):
+                    stack.append((False, child))
+        return results[0]
+
+    def encode_forest(self, trees: list[AstTree]) -> Tensor:
+        """Level-batched bottom-up encoding of a forest of ASTs into [len(trees), hidden_size]."""
+        if not trees:
+            return self.embedding.weight.new_zeros((0, self.hidden_size))
+
+        # Iterative post-order traversal to assign node ids, heights, and child links
+        node_tokens: list[int] = []
+        node_heights: list[int] = []
+        node_children: list[list[int]] = []
+        root_ids: list[int] = []
+
+        for tree in trees:
+            stack: list[tuple[bool, AstTree]] = [(False, tree)]
+            sub_ids: list[int] = []
+            while stack:
+                is_exit, node = stack.pop()
+                token_id, children = node
+                if is_exit:
+                    c_cnt = len(children)
+                    c_ids = sub_ids[-c_cnt:]
+                    del sub_ids[-c_cnt:]
+                    h = 1 + max(node_heights[cid] for cid in c_ids)
+                    gid = len(node_tokens)
+                    node_tokens.append(token_id)
+                    node_heights.append(h)
+                    node_children.append(c_ids)
+                    sub_ids.append(gid)
+                elif not children:
+                    gid = len(node_tokens)
+                    node_tokens.append(token_id)
+                    node_heights.append(0)
+                    node_children.append([])
+                    sub_ids.append(gid)
+                else:
+                    stack.append((True, node))
+                    for child in reversed(children):
+                        stack.append((False, child))
+            root_ids.append(sub_ids[0])
+
+        max_height = max(node_heights)
+        levels: list[list[int]] = [[] for _ in range(max_height + 1)]
+        for gid, h in enumerate(node_heights):
+            levels[h].append(gid)
+
+        # Record (level, local_pos) for each gid so edges gather in O(E) without O(H*N) cat
+        gid_to_lvl_pos: list[tuple[int, int]] = [(0, 0)] * len(node_tokens)
+        for lvl, level_gids in enumerate(levels):
+            for local_pos, gid in enumerate(level_gids):
+                gid_to_lvl_pos[gid] = (lvl, local_pos)
+
+        device = self.embedding.weight.device
+        level_h_tensors: list[Tensor] = []
+        level_c_tensors: list[Tensor] = []
+
+        # Height 0: leaves (no children -> hidden_gates(0) == 0)
+        leaf_gids = levels[0]
+        leaf_tok_t = torch.tensor([node_tokens[g] for g in leaf_gids], dtype=torch.long, device=device)
+        leaf_emb = self.embedding(leaf_tok_t)
+        i_g, o_g, u_g = self.input_gates(leaf_emb).chunk(3, dim=-1)
+        leaf_c = torch.sigmoid(i_g) * torch.tanh(u_g)
+        leaf_h = torch.sigmoid(o_g) * torch.tanh(leaf_c)
+        level_h_tensors.append(leaf_h)
+        level_c_tensors.append(leaf_c)
+
+        # Heights 1..max_height: batched internal nodes, gathering children per child_level in O(E)
+        for h in range(1, max_height + 1):
+            lvl_gids = levels[h]
+            n_lvl = len(lvl_gids)
+            tok_t = torch.tensor([node_tokens[g] for g in lvl_gids], dtype=torch.long, device=device)
+            emb = self.embedding(tok_t)
+
+            by_clvl: dict[int, tuple[list[int], list[int]]] = {}
+            for local_i, gid in enumerate(lvl_gids):
+                for c_gid in node_children[gid]:
+                    clvl, cpos = gid_to_lvl_pos[c_gid]
+                    bucket = by_clvl.get(clvl)
+                    if bucket is None:
+                        by_clvl[clvl] = ([local_i], [cpos])
+                    else:
+                        bucket[0].append(local_i)
+                        bucket[1].append(cpos)
+
+            p_parts: list[Tensor] = []
+            ch_parts: list[Tensor] = []
+            cc_parts: list[Tensor] = []
+            for clvl, (p_list, c_list) in by_clvl.items():
+                p_parts.append(torch.tensor(p_list, dtype=torch.long, device=device))
+                c_idx = torch.tensor(c_list, dtype=torch.long, device=device)
+                ch_parts.append(level_h_tensors[clvl][c_idx])
+                cc_parts.append(level_c_tensors[clvl][c_idx])
+
+            p_idx = p_parts[0] if len(p_parts) == 1 else torch.cat(p_parts, dim=0)
+            child_h = ch_parts[0] if len(ch_parts) == 1 else torch.cat(ch_parts, dim=0)
+            child_c = cc_parts[0] if len(cc_parts) == 1 else torch.cat(cc_parts, dim=0)
+
+            summed_h = child_h.new_zeros((n_lvl, self.hidden_size)).index_add(0, p_idx, child_h)
+            i_g, o_g, u_g = (self.input_gates(emb) + self.hidden_gates(summed_h)).chunk(3, dim=-1)
+
+            forget_in = self.input_forget(emb)[p_idx]
+            forget_gates = torch.sigmoid(forget_in + self.hidden_forget(child_h))
+            weighted_c = forget_gates * child_c
+
+            base_c = torch.sigmoid(i_g) * torch.tanh(u_g)
+            lvl_c = base_c.index_add(0, p_idx, weighted_c)
+            lvl_h = torch.sigmoid(o_g) * torch.tanh(lvl_c)
+
+            level_h_tensors.append(lvl_h)
+            level_c_tensors.append(lvl_c)
+
+        # Gather root hidden states per root level in O(num_roots)
+        roots_by_lvl: dict[int, tuple[list[int], list[int]]] = {}
+        for r_i, r_gid in enumerate(root_ids):
+            rlvl, rpos = gid_to_lvl_pos[r_gid]
+            bucket = roots_by_lvl.get(rlvl)
+            if bucket is None:
+                roots_by_lvl[rlvl] = ([r_i], [rpos])
+            else:
+                bucket[0].append(r_i)
+                bucket[1].append(rpos)
+
+        if len(roots_by_lvl) == 1:
+            rlvl, (_, rpos_list) = next(iter(roots_by_lvl.items()))
+            r_idx = torch.tensor(rpos_list, dtype=torch.long, device=device)
+            return level_h_tensors[rlvl][r_idx]
+
+        out = leaf_h.new_zeros((len(root_ids), self.hidden_size))
+        for rlvl, (r_out_list, rpos_list) in roots_by_lvl.items():
+            out_idx = torch.tensor(r_out_list, dtype=torch.long, device=device)
+            r_idx = torch.tensor(rpos_list, dtype=torch.long, device=device)
+            out = out.index_copy(0, out_idx, level_h_tensors[rlvl][r_idx])
+        return out
 
 
 class ASTNNClassifier(nn.Module):
@@ -315,20 +492,48 @@ class ASTNNClassifier(nn.Module):
 
     def encode_ast_batch(self, batch: list[list[AstTree]]) -> Tensor:
         """Encode a batch of statement-level AST forests into [batch_size, hidden_size]."""
-        ast_vecs: list[Tensor] = []
         ref_param = self.tree_encoder.embedding.weight
-        for sample in batch:
-            if not sample:
-                ast_vecs.append(ref_param.new_zeros(self.hidden_size))
-                continue
-            statement_vectors = torch.stack(
-                [self.tree_encoder.encode_tree(tree)[0] for tree in sample]
-            ).unsqueeze(0)
-            encoded, _ = self.statement_encoder(statement_vectors)
-            weights = torch.softmax(self.attention(encoded).squeeze(-1), dim=-1)
-            pooled = torch.sum(encoded * weights.unsqueeze(-1), dim=1).squeeze(0)
-            ast_vecs.append(pooled)
-        return torch.stack(ast_vecs)
+        if not batch:
+            return ref_param.new_zeros((0, self.hidden_size))
+
+        non_empty_indices: list[int] = []
+        lengths: list[int] = []
+        all_trees: list[AstTree] = []
+        for idx, sample in enumerate(batch):
+            if sample:
+                non_empty_indices.append(idx)
+                lengths.append(len(sample))
+                all_trees.extend(sample)
+
+        if not non_empty_indices:
+            return ref_param.new_zeros((len(batch), self.hidden_size))
+
+        all_stmt_vecs = self.tree_encoder.encode_forest(all_trees)
+        splits = torch.split(all_stmt_vecs, lengths, dim=0)
+        padded = nn.utils.rnn.pad_sequence(splits, batch_first=True)
+        max_len = padded.size(1)
+
+        packed = nn.utils.rnn.pack_padded_sequence(
+            padded, lengths, batch_first=True, enforce_sorted=False
+        )
+        encoded_packed, _ = self.statement_encoder(packed)
+        encoded, _ = nn.utils.rnn.pad_packed_sequence(
+            encoded_packed, batch_first=True, total_length=max_len
+        )
+
+        attn_logits = self.attention(encoded).squeeze(-1)
+        len_t = torch.tensor(lengths, dtype=torch.long, device=encoded.device)
+        mask = torch.arange(max_len, device=encoded.device).unsqueeze(0) >= len_t.unsqueeze(1)
+        attn_logits = attn_logits.masked_fill(mask, float("-inf"))
+        weights = torch.softmax(attn_logits, dim=-1)
+        pooled_non_empty = torch.sum(encoded * weights.unsqueeze(-1), dim=1)
+
+        if len(non_empty_indices) == len(batch):
+            return pooled_non_empty
+
+        out = ref_param.new_zeros((len(batch), self.hidden_size))
+        idx_t = torch.tensor(non_empty_indices, dtype=torch.long, device=encoded.device)
+        return out.index_copy(0, idx_t, pooled_non_empty)
 
     def forward(
         self,

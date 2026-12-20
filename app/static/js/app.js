@@ -155,6 +155,8 @@ int main() {
       state.currentProblemId = problemId;
       topProblemId.textContent = problemId;
       topProblemTitle.textContent = window.i18n.t("common.loading");
+      const topProblemLimits = document.getElementById("topProblemLimits");
+      if (topProblemLimits) topProblemLimits.textContent = "";
       leftBody.innerHTML = `<div style="padding: 20px;"><div class="spinner"></div> ${escapeHtml(window.i18n.t("problem.loading", { id: problemId }))}</div>`;
 
       // Update URL
@@ -169,6 +171,13 @@ int main() {
         state.problemDetail = detail;
 
         topProblemTitle.textContent = detail.title || problemId;
+        if (topProblemLimits) {
+          const tlDisp = detail.time_limit_display || (detail.time_limit_ms ? `${detail.time_limit_ms / 1000}s` : "");
+          const mlDisp = detail.memory_limit_display || (detail.memory_limit_kb ? `${Math.round(detail.memory_limit_kb / 1024)}MB` : "");
+          topProblemLimits.textContent = (tlDisp && mlDisp)
+            ? `Time Limit: ${tlDisp} | Memory Limit: ${mlDisp}`
+            : "";
+        }
 
         // Populate test cases (max 3 displayed for Dataset/TestCase, no fake cases)
         state.testCaseError = detail.test_case_error || "";
@@ -1670,6 +1679,15 @@ int main() {
       }
     }
 
+    const OWEN_CONCRETE_LABELS = new Set(["wrong_answer", "runtime_error", "time_limit_exceeded"]);
+
+    function hasValidOwenConclusion(sub) {
+      if (!sub || typeof sub !== "object") return false;
+      if (sub.hide_model_predictions === true) return true;
+      const pred = String(sub.owen_prediction || sub.owen_label || "").trim().toLowerCase();
+      return OWEN_CONCRETE_LABELS.has(pred);
+    }
+
     function renderHistoryTable(items) {
       const t = window.i18n.t;
       const tbody = document.getElementById("histTableBody");
@@ -1690,9 +1708,14 @@ int main() {
       tbody.innerHTML = items.map((s) => {
         const verdict = extractSubmissionVerdict(s);
         const compileAndPipe = `${localizedStatus(s.compile_status || "—")} (${localizedStatus(s.status || "—")})`;
-        const displayLabel = s.final_label || s.current_label || "";
-        const displaySource = s.final_label_source
-          || (s.label_source === "owen" ? "OWEN" : s.label_source === "models" ? "CONSENSUS" : "");
+        const owenConcluded = hasValidOwenConclusion(s);
+        const displayLabel = owenConcluded
+          ? (s.owen_prediction || s.owen_label || s.final_diagnostic_label || s.final_label || "")
+          : (s.final_diagnostic_label || s.final_label || s.current_label || "");
+        const displaySource = owenConcluded
+          ? "OWEN"
+          : (s.final_label_source
+            || (s.label_source === "owen" ? "OWEN" : s.label_source === "models" ? "CONSENSUS" : ""));
         const currentLabel = displayLabel
           ? `<div class="ai-review-meta">${escapeHtml(t("detail.currentLabel"))}: ${escapeHtml(displayLabel)}${displaySource ? ` · ${escapeHtml(displaySource)}` : ""}</div>`
           : "";
@@ -2099,21 +2122,54 @@ int main() {
           ? `<pre class="code-readonly" style="margin-top:8px; color:#ff9c9e;">${escapeHtml(comp.diagnostics.join("\n"))}</pre>`
           : `<div style="margin-top:6px; color: var(--text-muted);">${escapeHtml(t("common.none"))}</div>`;
         const execVerdict = sub.execution_verdict || verdict;
-        const displayFinalLabel = sub.final_label || sub.current_label || "";
-        const displayFinalSource = sub.final_label_source
-          || (sub.label_source === "owen" ? "OWEN" : sub.label_source === "models" ? "CONSENSUS" : "");
-        const hasModelLabels = Boolean(sub.astnn_label || sub.codebert_label || sub.classifier_label);
+        const verdictSourceRaw = analysis.verdict_source || comp.verdict_source || "";
+        const verdictSourceDisplay = {
+          judge: "Online Judge",
+          compiler: "Compiler",
+          output_checker: "Output Checker",
+          runtime_monitor: "Runtime Monitor",
+          memory_monitor: "Memory Monitor",
+          output_monitor: "Output Monitor",
+          internal_error: "Internal Error",
+        }[String(verdictSourceRaw).toLowerCase()] || (verdictSourceRaw || "Online Judge");
+        const owenConcluded = hasValidOwenConclusion(sub);
+        const displayFinalLabel = owenConcluded
+          ? (sub.owen_prediction || sub.owen_label || sub.final_diagnostic_label || sub.final_label || "")
+          : (sub.final_diagnostic_label || sub.final_label || sub.current_label || "");
+        const displayFinalSource = owenConcluded
+          ? "Owen"
+          : (sub.final_label_source === "CONSENSUS" || sub.label_source === "models"
+            ? "3-Model Consensus"
+            : (sub.final_label_source || "Unresolved"));
+        const normExec = String(execVerdict || "").toLowerCase().replace(/[-\s]+/g, "_");
+        const normDiag = String(displayFinalLabel || "").toLowerCase().replace(/[-\s]+/g, "_");
+        const hasDisagreement = Boolean(displayFinalLabel && owenConcluded && normExec && normDiag && normExec !== normDiag && !normExec.startsWith("compil"));
+        const disagreementBanner = hasDisagreement
+          ? `<div class="ai-review-meta" style="margin-top:6px; padding:6px 8px; border-left:3px solid var(--yellow, #d29922); background: rgba(210,153,34,0.08);"><strong>Lưu ý:</strong> Chẩn đoán AI (<code>${escapeHtml(displayFinalLabel)}</code>) khác với Execution Verdict chính thức (<code>${escapeHtml(execVerdict)}</code>). Kết quả từ ${escapeHtml(verdictSourceDisplay)} luôn được giữ làm verdict chính thức.</div>`
+          : "";
+        const hasModelLabels = !owenConcluded && Boolean(sub.astnn_label || sub.codebert_label || sub.classifier_label);
         const consensusBox = hasModelLabels
           ? `<div style="margin-top:8px; padding:8px 10px; border:1px solid var(--border); border-radius:6px; font-size:12px;">
               <div><strong>Three-Model Consensus:</strong> <span class="status-pill">${escapeHtml(sub.consensus_status || "ABSTAIN")}</span>${sub.consensus_label ? ` → <code>${escapeHtml(sub.consensus_label)}</code>` : ""}</div>
               <div style="margin-top:4px; color:var(--text-secondary);">ASTNN: <code>${escapeHtml(sub.astnn_label || "—")}</code> | CodeBERT: <code>${escapeHtml(sub.codebert_label || "—")}</code> | CodeClassifier: <code>${escapeHtml(sub.classifier_label || "—")}</code></div>
             </div>`
           : "";
+        const owenEvidenceLine = owenConcluded && sub.owen_evidence_summary
+          ? `<div class="ai-review-meta" style="margin-top:4px;"><strong>Owen Evidence:</strong> ${escapeHtml(sub.owen_evidence_summary)}</div>`
+          : "";
         const currentLabelInfo = displayFinalLabel
-          ? `<div style="margin-top:6px;"><strong>Final Diagnostic Label:</strong> <code>${escapeHtml(displayFinalLabel)}</code>${displayFinalSource ? ` · <strong>Label Source:</strong> <span>${escapeHtml(displayFinalSource)}</span>` : ""}</div>`
-          : `<div class="ai-review-meta" style="margin-top:6px;"><strong>Final Diagnostic Label:</strong> ${escapeHtml(analysis.model_label_status === "accepted_no_error" ? "None (Accepted)" : t("detail.noModelConsensus"))}</div>`;
+          ? `<div style="margin-top:6px;"><strong>AI Diagnostic Label:</strong> <code>${escapeHtml(displayFinalLabel)}</code> · <strong>Nguồn chẩn đoán:</strong> <span>${escapeHtml(displayFinalSource)}</span></div>${owenEvidenceLine}${disagreementBanner}`
+          : `<div class="ai-review-meta" style="margin-top:6px;"><strong>AI Diagnostic Label:</strong> ${escapeHtml(analysis.model_label_status === "accepted_no_error" ? "None (Accepted)" : t("detail.noModelConsensus"))}</div>`;
+        const metricsParts = [
+          `<strong>${escapeHtml(t("detail.execTime"))}</strong> ${comp.execution_time_ms ?? 0} ms`,
+          comp.peak_memory_kb ? `<strong>Peak Memory:</strong> ${(comp.peak_memory_kb / 1024).toFixed(1)} MB` : "",
+          comp.output_size_bytes ? `<strong>Output Size:</strong> ${comp.output_size_bytes} B` : "",
+          (comp.time_limit_ms || comp.memory_limit_kb) ? `<strong>Limits:</strong> ${comp.time_limit_ms ? (comp.time_limit_ms / 1000) + "s" : "—"} | ${comp.memory_limit_kb ? Math.round(comp.memory_limit_kb / 1024) + "MB" : "—"}` : "",
+          comp.termination_reason ? `<strong>Reason:</strong> <code>${escapeHtml(comp.termination_reason)}</code>` : "",
+        ].filter(Boolean).join(" | ");
         document.getElementById("detailCompilerBox").innerHTML = `
-          <div><strong>Execution Verdict:</strong> <code>${escapeHtml(execVerdict)}</code> | ${escapeHtml(t("detail.compileStatus"))} <strong>${escapeHtml(localizedStatus(comp.status || sub.compile_status || "—"))}</strong> | ${escapeHtml(t("detail.execTime"))} <strong>${comp.execution_time_ms ?? 0} ms</strong></div>
+          <div><strong>Execution Verdict:</strong> <code>${escapeHtml(execVerdict)}</code> · <strong>Nguồn verdict:</strong> <span>${escapeHtml(verdictSourceDisplay)}</span> | ${escapeHtml(t("detail.compileStatus"))} <strong>${escapeHtml(localizedStatus(comp.status || sub.compile_status || "—"))}</strong></div>
+          <div style="margin-top:4px; font-size:12px; color:var(--text-secondary);">${metricsParts}</div>
           ${consensusBox}
           ${currentLabelInfo}
           ${diagList}
@@ -2123,10 +2179,10 @@ int main() {
         const mvText = [
           mv.owen ? `${t("detail.modelOwen")} ${mv.owen}` : "",
           mv.taxonomy ? `${t("detail.modelTaxonomy")} ${mv.taxonomy}` : "",
-          sub.model_version ? `${t("detail.modelClassifierModels")} ${sub.model_version}` : "",
+          !owenConcluded && sub.model_version ? `${t("detail.modelClassifierModels")} ${sub.model_version}` : "",
           analysis.pipeline_version ? `${t("detail.modelPipeline")} ${analysis.pipeline_version}` : "",
         ].filter(Boolean).join(" | ");
-        document.getElementById("detailModelVersions").textContent = mvText || (sub.model_version || "");
+        document.getElementById("detailModelVersions").textContent = mvText || (!owenConcluded ? (sub.model_version || "") : "");
 
         let annotations = [];
         try {

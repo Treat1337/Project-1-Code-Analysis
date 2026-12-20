@@ -17,6 +17,11 @@ for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8", errors="replace")
 
 from scripts.codenet_dataset import prepare_dataset_cache, resolve_label_config_name
+from scripts.training_budget import (
+    DEFAULT_RESERVE_SEC,
+    DEFAULT_TOTAL_BUDGET_SEC,
+    TrainingBudgetManager,
+)
 MODELS = [
     ("TF-IDF + Logistic Regression", "train_classifier.py"),
     ("CodeBERT", "train_codebert.py"),
@@ -160,6 +165,18 @@ def main() -> int:
         default=50000,
         help="Number of samples per chunk for streaming/chunked training across all models (default: 50000)",
     )
+    parser.add_argument(
+        "--total-budget-hours",
+        type=float,
+        default=24.0,
+        help="Shared wall-clock training budget across all 3 models in hours (default: 24.0)",
+    )
+    parser.add_argument(
+        "--reserve-minutes",
+        type=float,
+        default=30.0,
+        help="Reserve minutes at end of budget for checkpointing, evaluation, and reporting (default: 30.0)",
+    )
     args = parser.parse_args()
     if args.chunk_size < 1:
         parser.error("--chunk-size must be positive")
@@ -281,22 +298,39 @@ def main() -> int:
     sub_env["PYTHONUTF8"] = "1"
     sub_env["PYTHONIOENCODING"] = "utf-8"
 
+    budget_path = args.output_dir / "training_budget.json"
+    budget_mgr = TrainingBudgetManager.load_or_create(
+        budget_path,
+        total_budget_sec=max(60.0, float(args.total_budget_hours) * 3600.0),
+        reserve_sec=max(0.0, float(args.reserve_minutes) * 60.0),
+        reset=bool(args.force or args.no_resume),
+    )
+    print(
+        f"Shared Budget: total={args.total_budget_hours:.2f}h | reserve={args.reserve_minutes:.1f}m | "
+        f"remaining_usable={budget_mgr.remaining_total_sec() / 3600.0:.2f}h | state={budget_path}",
+        flush=True,
+    )
+
     model_keys = {"train_classifier.py": "classifier", "train_codebert.py": "codebert", "train_astnn.py": "astnn"}
     for index, (model_name, script_name) in enumerate(MODELS, start=1):
         model_key = model_keys[script_name]
         metrics_file = args.output_dir / model_key / "metrics.json"
         if not args.force and not args.no_resume and metrics_file.is_file():
+            budget_mgr.finish_model(model_key, status="completed", stop_reason="already_completed")
             print(
                 f"\n{'=' * 16} MODEL {index}/{len(MODELS)}: {model_name} (SKIPPED - already done) {'=' * 16}",
                 flush=True,
             )
             continue
 
+        allocated_sec = budget_mgr.start_model(model_key)
         print(
-            f"\n{'=' * 16} MODEL {index}/{len(MODELS)}: {model_name} {'=' * 16}",
+            f"\n{'=' * 16} MODEL {index}/{len(MODELS)}: {model_name} "
+            f"(budget={allocated_sec / 3600.0:.2f}h) {'=' * 16}",
             flush=True,
         )
         model_args = common_args.copy()
+        model_args.extend(["--time-budget-sec", f"{allocated_sec:.2f}"])
         if script_name == "train_classifier.py":
             model_args[model_args.index(str(args.output_dir))] = str(args.output_dir / "classifier")
         elif script_name == "train_codebert.py":
@@ -311,6 +345,7 @@ def main() -> int:
         result = subprocess.run(command, cwd=PROJECT_ROOT, env=sub_env, check=False)
         _cleanup_resources(args.device)
         if result.returncode:
+            budget_mgr.finish_model(model_key, status="failed", stop_reason=f"exit_code={result.returncode}")
             print(
                 f"\nStopped at model {index}/{len(MODELS)} ({model_name}); "
                 f"exit code={result.returncode}. Earlier models and checkpoints were saved.",
@@ -318,7 +353,20 @@ def main() -> int:
                 flush=True,
             )
             return result.returncode
-        print(f"Completed model {index}/{len(MODELS)}: {model_name}", flush=True)
+        model_stop_reason = "completed"
+        if metrics_file.is_file():
+            try:
+                m_payload = json.loads(metrics_file.read_text(encoding="utf-8"))
+                model_stop_reason = str(m_payload.get("stop_reason") or "completed")
+            except (OSError, ValueError):
+                pass
+        budget_status = "stopped_budget" if model_stop_reason == "time_budget_reached" else "completed"
+        budget_mgr.finish_model(model_key, status=budget_status, stop_reason=model_stop_reason)
+        print(
+            f"Completed model {index}/{len(MODELS)}: {model_name} "
+            f"(status={budget_status}, remaining_usable={budget_mgr.remaining_total_sec() / 3600.0:.2f}h)",
+            flush=True,
+        )
 
     model_reports = []
     for model_key in ("classifier", "codebert", "astnn"):
@@ -329,6 +377,8 @@ def main() -> int:
         json.dumps(
             {
                 "dataset": str(args.dataset),
+                "label_config": resolved_config or "legacy",
+                "budget_summary": budget_mgr.to_dict(),
                 "results": model_reports,
             },
             indent=2,

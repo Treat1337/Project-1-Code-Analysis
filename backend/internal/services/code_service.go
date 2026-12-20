@@ -37,18 +37,28 @@ type CodeSubmitInput struct {
 }
 
 type CompilerAnalysisSummary struct {
-	Status          string   `json:"status"`
-	Verdict         string   `json:"verdict,omitempty"`
-	Diagnostics     []string `json:"diagnostics"`
-	CompilerStderr  string   `json:"compiler_stderr,omitempty"`
-	Stdout          string   `json:"stdout,omitempty"`
-	ExpectedStdout  string   `json:"expected_stdout,omitempty"`
-	OutputDiff      string   `json:"output_diff,omitempty"`
-	ExitCode        int      `json:"exit_code,omitempty"`
-	ExecutionTimeMs int64    `json:"execution_time_ms,omitempty"`
-	PassedCount     int      `json:"passed_count,omitempty"`
-	TotalCount      int      `json:"total_count,omitempty"`
-	Error           string   `json:"error,omitempty"`
+	Status            string   `json:"status"`
+	Verdict           string   `json:"verdict,omitempty"`
+	Diagnostics       []string `json:"diagnostics"`
+	CompilerStderr    string   `json:"compiler_stderr,omitempty"`
+	Stdout            string   `json:"stdout,omitempty"`
+	ExpectedStdout    string   `json:"expected_stdout,omitempty"`
+	OutputDiff        string   `json:"output_diff,omitempty"`
+	ExitCode          int      `json:"exit_code,omitempty"`
+	CompileTimeMs     int64    `json:"compile_time_ms,omitempty"`
+	ExecutionTimeMs   int64    `json:"execution_time_ms,omitempty"`
+	PeakMemoryKB      int64    `json:"peak_memory_kb,omitempty"`
+	OutputSizeBytes   int64    `json:"output_size_bytes,omitempty"`
+	TimeLimitMs       int      `json:"time_limit_ms,omitempty"`
+	MemoryLimitKB     int      `json:"memory_limit_kb,omitempty"`
+	LimitsSource      string   `json:"limits_source,omitempty"`
+	TerminationReason string   `json:"termination_reason,omitempty"`
+	VerdictSource     string   `json:"verdict_source,omitempty"`
+	JudgeStatus       string   `json:"judge_status,omitempty"`
+	RunnerStatus      string   `json:"runner_status,omitempty"`
+	PassedCount       int      `json:"passed_count,omitempty"`
+	TotalCount        int      `json:"total_count,omitempty"`
+	Error             string   `json:"error,omitempty"`
 }
 
 type ServiceStatusMap struct {
@@ -57,17 +67,19 @@ type ServiceStatusMap struct {
 }
 
 type StructuredAnalysisResult struct {
-	OwenRAG          map[string]any          `json:"owen_rag,omitempty"`
-	Compiler         CompilerAnalysisSummary `json:"compiler"`
-	ExecutionVerdict string                  `json:"execution_verdict,omitempty"`
-	ConsensusStatus  string                  `json:"consensus_status,omitempty"`
-	ConsensusLabel   string                  `json:"consensus_label,omitempty"`
-	ModelLabelStatus string                  `json:"model_label_status,omitempty"`
-	ModelLabelReason string                  `json:"model_label_reason,omitempty"`
-	ModelVersion     map[string]string       `json:"model_version,omitempty"`
-	PipelineVersion  string                  `json:"pipeline_version"`
-	AnalysisTimeMs   int64                   `json:"analysis_time_ms"`
-	ServiceStatus    ServiceStatusMap        `json:"service_status"`
+	OwenRAG                map[string]any          `json:"owen_rag,omitempty"`
+	Compiler               CompilerAnalysisSummary `json:"compiler"`
+	ExecutionVerdict       string                  `json:"execution_verdict,omitempty"`
+	VerdictSource          string                  `json:"verdict_source,omitempty"`
+	DiagnosticDisagreement bool                    `json:"diagnostic_disagreement,omitempty"`
+	ConsensusStatus        string                  `json:"consensus_status,omitempty"`
+	ConsensusLabel         string                  `json:"consensus_label,omitempty"`
+	ModelLabelStatus       string                  `json:"model_label_status,omitempty"`
+	ModelLabelReason       string                  `json:"model_label_reason,omitempty"`
+	ModelVersion           map[string]string       `json:"model_version,omitempty"`
+	PipelineVersion        string                  `json:"pipeline_version"`
+	AnalysisTimeMs         int64                   `json:"analysis_time_ms"`
+	ServiceStatus          ServiceStatusMap        `json:"service_status"`
 }
 
 type SubmitResponse struct {
@@ -77,16 +89,21 @@ type SubmitResponse struct {
 }
 
 type SubmissionAIAnalysis struct {
-	Annotations      []models.ErrorAnnotation
-	OwenReport       map[string]any
-	AnalysisStatus   string
-	CurrentLabel     string
-	LabelSource      string
-	FinalLabel       string
-	FinalLabelSource string
-	ConsensusLabel   string
-	ConsensusStatus  string
-	OwenStatus       string
+	Annotations          []models.ErrorAnnotation
+	OwenReport           map[string]any
+	AnalysisStatus       string
+	CurrentLabel         string
+	LabelSource          string
+	FinalLabel           string
+	FinalDiagnosticLabel string
+	FinalLabelSource     string
+	ConsensusLabel       string
+	ConsensusStatus      string
+	OwenStatus           string
+	OwenPrediction       string
+	OwenAnalysisStatus   string
+	OwenEvidenceSummary  string
+	HideModelPredictions bool
 }
 
 type CodeService struct {
@@ -94,6 +111,7 @@ type CodeService struct {
 	ai               AIClient
 	submissions      *repositories.SubmissionRepository
 	errorAnnotations *repositories.ErrorAnnotationRepository
+	problemLimits    *ProblemLimitStore
 	maxCodeBytes     int
 	pipelineVersion  string
 	analyzeMu        sync.Mutex
@@ -111,10 +129,23 @@ func NewCodeService(
 		compiler:        compiler,
 		ai:              ai,
 		submissions:     submissions,
+		problemLimits:   NewProblemLimitStore(""),
 		maxCodeBytes:    maxCodeBytes,
 		pipelineVersion: pipelineVersion,
 		analyzeLocks:    make(map[int64]*sync.Mutex),
 	}
+}
+
+func (s *CodeService) SetProblemLimitStore(store *ProblemLimitStore) {
+	s.problemLimits = store
+}
+
+// GetProblemLimits returns an isolated copy of time/memory limits for problemID.
+func (s *CodeService) GetProblemLimits(problemID string) ProblemLimits {
+	if s.problemLimits == nil {
+		s.problemLimits = NewProblemLimitStore("")
+	}
+	return s.problemLimits.Resolve(problemID)
 }
 
 func (s *CodeService) lockSubmissionAnalysis(submissionID int64) func() {
@@ -143,14 +174,30 @@ func (s *CodeService) Run(ctx context.Context, input CodeRunInput) (CompilerResu
 		return CompilerResult{}, err
 	}
 
-	return s.compiler.Execute(ctx, CompilerRequest{
-		ProblemID:      strings.TrimSpace(input.ProblemID),
+	problemID := strings.TrimSpace(input.ProblemID)
+	limits := s.GetProblemLimits(problemID)
+	res, err := s.compiler.Execute(ctx, CompilerRequest{
+		ProblemID:      problemID,
 		Language:       lang,
 		Code:           input.Code,
 		CustomInput:    input.CustomInput,
 		ExpectedOutput: input.ExpectedOutput,
 		RunAll:         false,
+		TimeLimitMs:    limits.TimeLimitMs,
+		MemoryLimitKB:  limits.MemoryLimitKB,
 	})
+	if err == nil {
+		if res.TimeLimitMs == 0 {
+			res.TimeLimitMs = limits.TimeLimitMs
+		}
+		if res.MemoryLimitKB == 0 {
+			res.MemoryLimitKB = limits.MemoryLimitKB
+		}
+		if res.LimitsSource == "" {
+			res.LimitsSource = limits.Source
+		}
+	}
+	return res, err
 }
 
 // Submit creates a processing submission, executes the compiler and initial model labeling.
@@ -198,14 +245,28 @@ func (s *CodeService) Submit(ctx context.Context, userID int64, input CodeSubmit
 	svcStatus := ServiceStatusMap{Compiler: "ok", AI: "skipped"}
 	var errParts []string
 
-	// 1. Run Compiler Service (Submit only grades & persists; AI Analysis is triggered on demand by user)
+	// 1. Run Compiler Service with per-problem limits (Submit only grades & persists; AI Analysis is triggered on demand by user)
+	limits := s.GetProblemLimits(problemID)
 	compRes, compErr := s.compiler.Execute(ctx, CompilerRequest{
-		ProblemID:   problemID,
-		Language:    lang,
-		Code:        input.Code,
-		CustomInput: input.CustomInput,
-		RunAll:      true,
+		ProblemID:     problemID,
+		Language:      lang,
+		Code:          input.Code,
+		CustomInput:   input.CustomInput,
+		RunAll:        true,
+		TimeLimitMs:   limits.TimeLimitMs,
+		MemoryLimitKB: limits.MemoryLimitKB,
 	})
+	if compErr == nil {
+		if compRes.TimeLimitMs == 0 {
+			compRes.TimeLimitMs = limits.TimeLimitMs
+		}
+		if compRes.MemoryLimitKB == 0 {
+			compRes.MemoryLimitKB = limits.MemoryLimitKB
+		}
+		if compRes.LimitsSource == "" {
+			compRes.LimitsSource = limits.Source
+		}
+	}
 
 	var compilerSummary CompilerAnalysisSummary
 	var compileStatus string
@@ -228,14 +289,24 @@ func (s *CodeService) Submit(ctx context.Context, userID int64, input CodeSubmit
 		compPtr = &compRes
 		compileStatus = compRes.CompileStatus
 		compilerSummary = CompilerAnalysisSummary{
-			Status:          compRes.CompileStatus,
-			Verdict:         compRes.Verdict,
-			Diagnostics:     compRes.CompileDiagnostics,
-			CompilerStderr:  compRes.Stderr,
-			ExitCode:        compRes.ExitCode,
-			ExecutionTimeMs: compRes.ExecutionTimeMs,
-			PassedCount:     compRes.PassedCount,
-			TotalCount:      compRes.TotalCount,
+			Status:            compRes.CompileStatus,
+			Verdict:           compRes.Verdict,
+			Diagnostics:       compRes.CompileDiagnostics,
+			CompilerStderr:    compRes.Stderr,
+			ExitCode:          compRes.ExitCode,
+			CompileTimeMs:     compRes.CompileTimeMs,
+			ExecutionTimeMs:   compRes.ExecutionTimeMs,
+			PeakMemoryKB:      compRes.PeakMemoryKB,
+			OutputSizeBytes:   compRes.OutputSizeBytes,
+			TimeLimitMs:       compRes.TimeLimitMs,
+			MemoryLimitKB:     compRes.MemoryLimitKB,
+			LimitsSource:      compRes.LimitsSource,
+			TerminationReason: compRes.TerminationReason,
+			VerdictSource:     compRes.VerdictSource,
+			JudgeStatus:       compRes.JudgeStatus,
+			RunnerStatus:      compRes.RunnerStatus,
+			PassedCount:       compRes.PassedCount,
+			TotalCount:        compRes.TotalCount,
 		}
 		compilerSummary.Stdout, compilerSummary.ExpectedStdout, compilerSummary.OutputDiff =
 			compilerOutputEvidence(compRes)
@@ -245,10 +316,16 @@ func (s *CodeService) Submit(ctx context.Context, userID int64, input CodeSubmit
 	}
 
 	executionVerdict, shouldRunModels, compilerLabel := classifyExecutionVerdict(compErr, compPtr)
+	verdictSource := compilerSummary.VerdictSource
+	if verdictSource == "" {
+		verdictSource = canonicalVerdictSource(executionVerdict)
+	}
+	compilerSummary.VerdictSource = verdictSource
 
 	analysis := StructuredAnalysisResult{
 		Compiler:         compilerSummary,
 		ExecutionVerdict: executionVerdict,
+		VerdictSource:    verdictSource,
 		ConsensusStatus:  "ABSTAIN",
 		ModelVersion:     make(map[string]string),
 		PipelineVersion:  s.pipelineVersion,
@@ -280,6 +357,24 @@ func (s *CodeService) Submit(ctx context.Context, userID int64, input CodeSubmit
 			analysis.ModelLabelStatus = "accepted_no_error"
 			analysis.ModelLabelReason = "code accepted; no error diagnostic label assigned"
 			historyEvidence = "All test cases passed"
+		case "MEMORY_LIMIT_EXCEEDED":
+			finalLabel = "MEMORY_LIMIT_EXCEEDED"
+			finalLabelSource = "COMPILER/JUDGE"
+			analysis.ModelLabelStatus = "skipped_memory_limit_exceeded"
+			analysis.ModelLabelReason = "memory limit exceeded determined by memory monitor"
+			historyEvidence = "Process exceeded configured memory limit"
+		case "PRESENTATION_ERROR":
+			finalLabel = "PRESENTATION_ERROR"
+			finalLabelSource = "COMPILER/JUDGE"
+			analysis.ModelLabelStatus = "skipped_presentation_error"
+			analysis.ModelLabelReason = "presentation error determined by output checker"
+			historyEvidence = "Content matched but formatting differed"
+		case "OUTPUT_LIMIT_EXCEEDED":
+			finalLabel = "OUTPUT_LIMIT_EXCEEDED"
+			finalLabelSource = "COMPILER/JUDGE"
+			analysis.ModelLabelStatus = "skipped_output_limit_exceeded"
+			analysis.ModelLabelReason = "output limit exceeded determined by output monitor"
+			historyEvidence = "Process exceeded configured output limit"
 		case "INTERNAL_ERROR":
 			analysis.ModelLabelStatus = "skipped_internal_error"
 			analysis.ModelLabelReason = "execution service internal error; no user error label assigned"
@@ -382,7 +477,7 @@ func (s *CodeService) Submit(ctx context.Context, userID int64, input CodeSubmit
 	// Determine overall submission status strictly from execution/compiler result.
 	overallStatus := "completed"
 	switch {
-	case compErr != nil:
+	case compErr != nil || executionVerdict == "INTERNAL_ERROR":
 		overallStatus = "failed"
 	case compileStatus == "compile_error":
 		overallStatus = "compile_error"
@@ -539,9 +634,70 @@ func (s *CodeService) AnalyzeSubmission(ctx context.Context, submissionID, userI
 	}
 
 	log.Printf(
-		"event=owen_analysis_start request_id=%s submission_id=%d current_label=%q label_source=%q verdict=%q",
-		requestID, sub.ID, sub.CurrentLabel, sub.LabelSource, verdict,
+		"event=owen_analysis_start request_id=%s submission_id=%d current_label=%q label_source=%q verdict=%q exec_verdict=%q",
+		requestID, sub.ID, sub.CurrentLabel, sub.LabelSource, verdict, sub.ExecutionVerdict,
 	)
+
+	execVerdict := strings.TrimSpace(sub.ExecutionVerdict)
+	if execVerdict == "" {
+		execVerdict = strings.TrimSpace(analysis.ExecutionVerdict)
+	}
+	if execVerdict == "" {
+		switch normalizePrimaryLabel(verdict) {
+		case "accepted":
+			execVerdict = "ACCEPTED"
+		case "compile_error":
+			execVerdict = "COMPILATION_ERROR"
+		case "wrong_answer":
+			execVerdict = "WRONG_ANSWER"
+		case "presentation_error":
+			execVerdict = "PRESENTATION_ERROR"
+		case "output_limit_exceeded":
+			execVerdict = "OUTPUT_LIMIT_EXCEEDED"
+		case "time_limit_exceeded":
+			execVerdict = "TIME_LIMIT_EXCEEDED"
+		case "memory_limit_exceeded":
+			execVerdict = "MEMORY_LIMIT_EXCEEDED"
+		case "runtime_error":
+			execVerdict = "RUNTIME_ERROR"
+		default:
+			execVerdict = "UNKNOWN"
+		}
+	}
+	hasEvidence := strings.TrimSpace(compilerMessage) != "" ||
+		strings.TrimSpace(analysis.Compiler.Stdout) != "" ||
+		strings.TrimSpace(analysis.Compiler.ExpectedStdout) != "" ||
+		strings.TrimSpace(analysis.Compiler.OutputDiff) != ""
+
+	if allowed, skipReason := ShouldCallOwen(execVerdict, sub.FinalLabelSource, hasEvidence); !allowed {
+		log.Printf(
+			"event=owen_analysis_skipped request_id=%s submission_id=%d exec_verdict=%q reason=%q",
+			requestID, sub.ID, execVerdict, skipReason,
+		)
+		savedAnnotations, _ := s.errorAnnotations.ListForSubmission(ctx, sub.ID, userID)
+		return SubmissionAIAnalysis{
+			Annotations: savedAnnotations,
+			OwenReport: map[string]any{
+				"analysis_status":       "skipped",
+				"classification_status": "skipped",
+				"primary_label":         "unknown",
+				"skip_reason":           skipReason,
+			},
+			AnalysisStatus:       "skipped",
+			CurrentLabel:         sub.CurrentLabel,
+			LabelSource:          sub.LabelSource,
+			FinalLabel:           sub.FinalLabel,
+			FinalDiagnosticLabel: sub.FinalDiagnosticLabel,
+			FinalLabelSource:     sub.FinalLabelSource,
+			ConsensusLabel:       sub.ConsensusLabel,
+			ConsensusStatus:      sub.ConsensusStatus,
+			OwenStatus:           sub.OwenStatus,
+			OwenPrediction:       sub.OwenPrediction,
+			OwenAnalysisStatus:   "SKIPPED",
+			OwenEvidenceSummary:  sub.OwenEvidenceSummary,
+			HideModelPredictions: sub.HideModelPredictions,
+		}, nil
+	}
 
 	var result AIPredictResult
 	var analysisErr error
@@ -575,31 +731,29 @@ func (s *CodeService) AnalyzeSubmission(ctx context.Context, submissionID, userI
 	}
 
 	rawAnnotations := make([]models.ErrorAnnotation, 0)
-	owenLabel, _ := result.OwenRAG["primary_label"].(string)
-	owenLabel = normalizePrimaryLabel(owenLabel)
-	if !models.IsPrimaryLabel(owenLabel) || !hasValidOwenPrimaryLabel(result.OwenRAG) ||
-		!isCompatibleWithCompiler(owenLabel, verdict) {
-		owenLabel = ""
+	rawOwenLabel, _ := result.OwenRAG["primary_label"].(string)
+	normalizedOwen := NormalizeOwenLabel(rawOwenLabel)
+	owenLabel := ""
+	if IsValidOwenConclusion(normalizedOwen) && hasValidOwenPrimaryLabel(result.OwenRAG) &&
+		isCompatibleWithCompiler(normalizedOwen, verdict) {
+		owenLabel = normalizedOwen
+	} else {
+		normalizedOwen = OwenLabelUnknown
 	}
-	currentLabel := owenLabel
-	labelSource := ""
 	fallbackLabel := ""
 	fallbackSource := ""
-	if owenLabel != "" {
-		labelSource = "owen"
-	} else {
-		currentLabel, labelSource = fallbackSubmissionLabel(sub, analysis, verdict, modelPredictions)
-		fallbackLabel, fallbackSource = currentLabel, labelSource
+	if owenLabel == "" {
+		fallbackLabel, fallbackSource = fallbackSubmissionLabel(sub, analysis, verdict, modelPredictions)
 	}
 
-	if report, ok := result.OwenRAG["error_annotations"].([]any); ok {
+	if report, ok := result.OwenRAG["error_annotations"].([]any); ok && owenLabel != "" {
 		for _, raw := range report {
 			item, ok := raw.(map[string]any)
 			if !ok {
 				continue
 			}
 			annotation, valid := validateErrorAnnotation(item, sub.SourceCode)
-			if valid && annotation.LabelID == owenLabel && owenLabel != "accepted" {
+			if valid && annotation.LabelID == owenLabel {
 				rawAnnotations = append(rawAnnotations, annotation)
 			}
 		}
@@ -608,10 +762,13 @@ func (s *CodeService) AnalyzeSubmission(ctx context.Context, submissionID, userI
 	owenStatusRaw := strings.ToLower(strings.TrimSpace(fmt.Sprint(result.OwenRAG["analysis_status"])))
 	owenFailed := analysisErr != nil || owenStatusRaw == "error"
 	owenAnalysisStatus := "unknown"
+	owenSemanticStatus := "UNKNOWN"
 	if owenFailed {
 		owenAnalysisStatus = "unknown"
-	} else if classificationStatus, _ := result.OwenRAG["classification_status"].(string); classificationStatus == "classified" && owenLabel != "" {
+		owenSemanticStatus = "FAILED"
+	} else if owenLabel != "" {
 		owenAnalysisStatus = "completed"
+		owenSemanticStatus = "COMPLETED"
 	}
 	modelName := ""
 	if result.ModelVersion != nil {
@@ -631,23 +788,20 @@ func (s *CodeService) AnalyzeSubmission(ctx context.Context, submissionID, userI
 		reportJSONStr = string(reportJSON)
 	}
 
-	owenEvidence, _ := result.OwenRAG["primary_label_evidence"].(string)
+	owenEvidenceRaw, _ := result.OwenRAG["primary_label_evidence"].(string)
+	owenEvidence := TruncateEvidenceSummary(owenEvidenceRaw)
+	// Owen's final diagnostic label is strictly its 4-label conclusion (never a taxonomy ID).
 	owenDiagnostic := owenLabel
-	if owenLabel != "" {
-		if rawLabels, ok := result.OwenRAG["labels"].([]any); ok {
-			for _, raw := range rawLabels {
-				item, ok := raw.(map[string]any)
-				if !ok {
-					continue
-				}
-				lblID, _ := item["label_id"].(string)
-				lblID = strings.TrimSpace(lblID)
-				if lblID != "" && lblID != "UNKNOWN_OR_INSUFFICIENT_INFO" && lblID != "QUALITY_NO_ERROR" {
-					owenDiagnostic = lblID
-					break
-				}
-			}
-		}
+
+	officialCanonical := normalizePrimaryLabel(execVerdict)
+	disagreement := owenLabel != "" && officialCanonical != "" && owenLabel != officialCanonical
+	if disagreement {
+		result.OwenRAG["diagnostic_disagreement"] = true
+		result.OwenRAG["official_execution_verdict"] = execVerdict
+		log.Printf(
+			"event=owen_judge_disagreement request_id=%s submission_id=%d official_verdict=%q owen_prediction=%q action=preserve_official_verdict",
+			requestID, sub.ID, execVerdict, owenLabel,
+		)
 	}
 
 	owenStatus := "FAILED"
@@ -660,19 +814,21 @@ func (s *CodeService) AnalyzeSubmission(ctx context.Context, submissionID, userI
 	}
 
 	if err := s.errorAnnotations.ApplyOwenPipelineResult(ctx, repositories.OwenPipelineUpdate{
-		SubmissionID:    sub.ID,
-		UserID:          userID,
-		AnalysisStatus:  owenAnalysisStatus,
-		ModelName:       modelName,
-		PipelineVersion: pipelineVersion,
-		CanonicalLabel:  owenLabel,
-		DiagnosticLabel: owenDiagnostic,
-		FallbackLabel:   fallbackLabel,
-		FallbackSource:  fallbackSource,
-		OwenStatus:      owenStatus,
-		Evidence:        owenEvidence,
-		ReportJSON:      reportJSONStr,
-		Annotations:     rawAnnotations,
+		SubmissionID:       sub.ID,
+		UserID:             userID,
+		AnalysisStatus:     owenAnalysisStatus,
+		ModelName:          modelName,
+		PipelineVersion:    pipelineVersion,
+		CanonicalLabel:     owenLabel,
+		DiagnosticLabel:    owenDiagnostic,
+		OwenPrediction:     normalizedOwen,
+		OwenAnalysisStatus: owenSemanticStatus,
+		FallbackLabel:      fallbackLabel,
+		FallbackSource:     fallbackSource,
+		OwenStatus:         owenStatus,
+		Evidence:           owenEvidence,
+		ReportJSON:         reportJSONStr,
+		Annotations:        rawAnnotations,
 	}); err != nil {
 		log.Printf(
 			"event=owen_analysis_end request_id=%s submission_id=%d duration_ms=%d ai_status=%q db_status=error err=%q",
@@ -698,21 +854,26 @@ func (s *CodeService) AnalyzeSubmission(ctx context.Context, submissionID, userI
 		errMsg = e
 	}
 	log.Printf(
-		"event=owen_analysis_end request_id=%s submission_id=%d duration_ms=%d ai_status=%q rag_status=%q ollama_status=%q owen_label=%q current_label=%q label_source=%q db_status=ok err=%q",
-		requestID, sub.ID, time.Since(started).Milliseconds(), owenStatusRaw, ragStatus, ollamaStatus, owenLabel, updated.CurrentLabel, updated.LabelSource, errMsg,
+		"event=owen_analysis_end request_id=%s submission_id=%d duration_ms=%d ai_status=%q rag_status=%q ollama_status=%q owen_label=%q owen_prediction=%q current_label=%q label_source=%q db_status=ok err=%q",
+		requestID, sub.ID, time.Since(started).Milliseconds(), owenStatusRaw, ragStatus, ollamaStatus, owenLabel, normalizedOwen, updated.CurrentLabel, updated.LabelSource, errMsg,
 	)
 
 	return SubmissionAIAnalysis{
-		Annotations:      savedAnnotations,
-		OwenReport:       result.OwenRAG,
-		AnalysisStatus:   owenAnalysisStatus,
-		CurrentLabel:     updated.CurrentLabel,
-		LabelSource:      updated.LabelSource,
-		FinalLabel:       updated.FinalLabel,
-		FinalLabelSource: updated.FinalLabelSource,
-		ConsensusLabel:   updated.ConsensusLabel,
-		ConsensusStatus:  updated.ConsensusStatus,
-		OwenStatus:       updated.OwenStatus,
+		Annotations:          savedAnnotations,
+		OwenReport:           result.OwenRAG,
+		AnalysisStatus:       owenAnalysisStatus,
+		CurrentLabel:         updated.CurrentLabel,
+		LabelSource:          updated.LabelSource,
+		FinalLabel:           updated.FinalLabel,
+		FinalDiagnosticLabel: updated.FinalDiagnosticLabel,
+		FinalLabelSource:     updated.FinalLabelSource,
+		ConsensusLabel:       updated.ConsensusLabel,
+		ConsensusStatus:      updated.ConsensusStatus,
+		OwenStatus:           updated.OwenStatus,
+		OwenPrediction:       updated.OwenPrediction,
+		OwenAnalysisStatus:   updated.OwenAnalysisStatus,
+		OwenEvidenceSummary:  updated.OwenEvidenceSummary,
+		HideModelPredictions: updated.HideModelPredictions,
 	}, nil
 }
 
@@ -794,6 +955,27 @@ func formatModelPredictionLog(p ModelPrediction) string {
 		return "unavailable"
 	}
 	return fmt.Sprintf("%s(%.3f)", p.Label, p.Confidence)
+}
+
+func canonicalVerdictSource(executionVerdict string) string {
+	switch strings.ToUpper(strings.TrimSpace(executionVerdict)) {
+	case "ACCEPTED":
+		return "judge"
+	case "COMPILATION_ERROR":
+		return "compiler"
+	case "WRONG_ANSWER", "PRESENTATION_ERROR":
+		return "output_checker"
+	case "RUNTIME_ERROR", "TIME_LIMIT_EXCEEDED":
+		return "runtime_monitor"
+	case "MEMORY_LIMIT_EXCEEDED":
+		return "memory_monitor"
+	case "OUTPUT_LIMIT_EXCEEDED":
+		return "output_monitor"
+	case "INTERNAL_ERROR":
+		return "internal_error"
+	default:
+		return "unresolved"
+	}
 }
 
 func pointerValue(value *string) string {

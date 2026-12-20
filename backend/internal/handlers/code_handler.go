@@ -35,6 +35,13 @@ type submitCodeRequest struct {
 	RequestID          string `json:"request_id"`
 }
 
+// GetProblemLimits handles GET /api/problems/{id}/limits.
+func (h *CodeHandler) GetProblemLimits(w http.ResponseWriter, r *http.Request) {
+	problemID := r.PathValue("id")
+	limits := h.codeService.GetProblemLimits(problemID)
+	writeJSON(w, http.StatusOK, limits)
+}
+
 // Run handles POST /api/code/run (requires session, does NOT save to submissions).
 func (h *CodeHandler) Run(w http.ResponseWriter, r *http.Request) {
 	if _, ok := middleware.UserFromContext(r.Context()); !ok {

@@ -189,7 +189,7 @@ func TestVerdictFirstConsensusAndOwenOverrideMatrix(t *testing.T) {
 			t.Fatalf("owen override status = %d (%s)", resp.StatusCode, body)
 		}
 		_ = db.QueryRow(`SELECT final_label, final_label_source, consensus_label, owen_status FROM submissions WHERE id = ?`, subRes.Submission.ID).Scan(&finalLbl, &finalSrc, &consLbl, &owenSt)
-		if finalLbl != "LOGIC_WRONG_COMPUTATION_OR_ALGORITHM" || finalSrc != "OWEN" || consLbl != "LOGIC_WRONG_CONDITION_OR_BRANCH" || owenSt != "SUCCESS" {
+		if finalLbl != "wrong_answer" || finalSrc != "OWEN" || consLbl != "LOGIC_WRONG_CONDITION_OR_BRANCH" || owenSt != "SUCCESS" {
 			t.Fatalf("after override: final=%q src=%q cons=%q owen=%q", finalLbl, finalSrc, consLbl, owenSt)
 		}
 		var histCount int

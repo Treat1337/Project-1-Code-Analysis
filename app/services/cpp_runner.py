@@ -62,7 +62,13 @@ def runner_status() -> dict[str, Any]:
     return {"available": True, "image": RUNNER_IMAGE}
 
 
-def analyze_cpp(code: str, test_cases: list[dict[str, str]]) -> dict[str, Any]:
+def analyze_cpp(
+    code: str,
+    test_cases: list[dict[str, str]],
+    *,
+    time_limit_ms: int | None = None,
+    memory_limit_kb: int | None = None,
+) -> dict[str, Any]:
     docker = _docker_command()
     if docker is None:
         raise RunnerUnavailable("Docker is not installed; submitted code was not executed")
@@ -70,6 +76,20 @@ def analyze_cpp(code: str, test_cases: list[dict[str, str]]) -> dict[str, Any]:
     status = runner_status()
     if not status["available"]:
         raise RunnerUnavailable(status["reason"])
+
+    effective_case_timeout = (
+        max(0.1, float(time_limit_ms) / 1000.0)
+        if time_limit_ms is not None and time_limit_ms > 0
+        else CASE_TIMEOUT_SECONDS
+    )
+    effective_mem_kb = (
+        max(16 * 1024, int(memory_limit_kb))
+        if memory_limit_kb is not None and memory_limit_kb > 0
+        else 512 * 1024
+    )
+    # Reserve headroom in the container cgroup for g++ compilation;
+    # runner.py enforces the exact per-problem memory_limit_kb on the student binary via RLIMIT_AS.
+    docker_mem_mb = max(512, (effective_mem_kb + 1023) // 1024 + 128)
 
     with tempfile.TemporaryDirectory(prefix="code-analysis-", dir=str(TEMP_DIR)) as temp_dir:
         source_path = Path(temp_dir) / "main.cpp"
@@ -82,9 +102,10 @@ def analyze_cpp(code: str, test_cases: list[dict[str, str]]) -> dict[str, Any]:
         request = {
             "source": "/input/main.cpp",
             "test_cases": test_cases,
-            "case_timeout": CASE_TIMEOUT_SECONDS,
+            "case_timeout": effective_case_timeout,
             "compile_timeout": COMPILE_TIMEOUT_SECONDS,
             "max_output_bytes": MAX_OUTPUT_BYTES,
+            "memory_limit_kb": effective_mem_kb,
         }
         container_name = f"code-analysis-{uuid.uuid4().hex}"
         command = [
@@ -95,15 +116,15 @@ def analyze_cpp(code: str, test_cases: list[dict[str, str]]) -> dict[str, Any]:
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
             "--pids-limit=64",
-            "--memory=512m",
-            "--memory-swap=512m",
+            f"--memory={docker_mem_mb}m",
+            f"--memory-swap={docker_mem_mb}m",
             "--cpus=0.5",
             "--user=65534:65534",
             "--tmpfs=/tmp:rw,nosuid,nodev,exec,size=64m",
             "--mount", f"type=bind,source={temp_dir},target=/input,readonly",
             RUNNER_IMAGE,
         ]
-        wall_timeout = COMPILE_TIMEOUT_SECONDS + (CASE_TIMEOUT_SECONDS + 1) * len(test_cases) + 5
+        wall_timeout = COMPILE_TIMEOUT_SECONDS + (effective_case_timeout + 1) * len(test_cases) + 5
         try:
             result = subprocess.run(
                 command,

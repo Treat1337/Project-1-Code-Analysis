@@ -25,6 +25,8 @@ type CompilerRequest struct {
 	CustomInput    string `json:"custom_input"`
 	ExpectedOutput string `json:"expected_output,omitempty"`
 	RunAll         bool   `json:"run_all"`
+	TimeLimitMs    int    `json:"time_limit_ms,omitempty"`
+	MemoryLimitKB  int    `json:"memory_limit_kb,omitempty"`
 }
 
 type CompilerTestCaseResult struct {
@@ -41,9 +43,20 @@ type CompilerResult struct {
 	Stdout             string                   `json:"stdout"`
 	Stderr             string                   `json:"stderr"`
 	ExitCode           int                      `json:"exit_code"`
+	Signal             *int                     `json:"signal,omitempty"`
 	CompileDiagnostics []string                 `json:"compile_diagnostics"`
 	CompileStatus      string                   `json:"compile_status"`
+	CompileTimeMs      int64                    `json:"compile_time_ms,omitempty"`
 	ExecutionTimeMs    int64                    `json:"execution_time_ms"`
+	PeakMemoryKB       int64                    `json:"peak_memory_kb,omitempty"`
+	OutputSizeBytes    int64                    `json:"output_size_bytes,omitempty"`
+	TimeLimitMs        int                      `json:"time_limit_ms,omitempty"`
+	MemoryLimitKB      int                      `json:"memory_limit_kb,omitempty"`
+	LimitsSource       string                   `json:"limits_source,omitempty"`
+	TerminationReason  string                   `json:"termination_reason,omitempty"`
+	VerdictSource      string                   `json:"verdict_source,omitempty"`
+	JudgeStatus        string                   `json:"judge_status,omitempty"`
+	RunnerStatus       string                   `json:"runner_status,omitempty"`
 	ExecutionStatus    string                   `json:"execution_status"`
 	Verdict            string                   `json:"verdict"`
 	PassedCount        int                      `json:"passed_count,omitempty"`
@@ -101,15 +114,27 @@ func (c *HTTPCompilerClient) Execute(ctx context.Context, req CompilerRequest) (
 	}
 
 	var raw struct {
-		Verdict      string                   `json:"verdict"`
-		ActualOutput string                   `json:"actual_output"`
-		Stdout       string                   `json:"stdout"`
-		Stderr       string                   `json:"stderr"`
-		Diagnostic   string                   `json:"diagnostic"`
-		DurationMs   int64                    `json:"duration_ms"`
-		PassedCount  int                      `json:"passed_count"`
-		TotalCount   int                      `json:"total_count"`
-		Tests        []CompilerTestCaseResult `json:"tests"`
+		Verdict           string                   `json:"verdict"`
+		ActualOutput      string                   `json:"actual_output"`
+		Stdout            string                   `json:"stdout"`
+		Stderr            string                   `json:"stderr"`
+		Diagnostic        string                   `json:"diagnostic"`
+		DurationMs        int64                    `json:"duration_ms"`
+		CompileTimeMs     int64                    `json:"compile_time_ms"`
+		PeakMemoryKB      int64                    `json:"peak_memory_kb"`
+		OutputSizeBytes   int64                    `json:"output_size_bytes"`
+		TimeLimitMs       int                      `json:"time_limit_ms"`
+		MemoryLimitKB     int                      `json:"memory_limit_kb"`
+		LimitsSource      string                   `json:"limits_source"`
+		ExitCode          *int                     `json:"exit_code"`
+		Signal            *int                     `json:"signal"`
+		TerminationReason string                   `json:"termination_reason"`
+		VerdictSource     string                   `json:"verdict_source"`
+		JudgeStatus       string                   `json:"judge_status"`
+		RunnerStatus      string                   `json:"runner_status"`
+		PassedCount       int                      `json:"passed_count"`
+		TotalCount        int                      `json:"total_count"`
+		Tests             []CompilerTestCaseResult `json:"tests"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return CompilerResult{}, fmt.Errorf("decode compiler response: %w", err)
@@ -135,6 +160,9 @@ func (c *HTTPCompilerClient) Execute(ctx context.Context, req CompilerRequest) (
 
 	lowerVerdict := strings.ToLower(verdict)
 	switch {
+	case lowerVerdict == "internal error" || lowerVerdict == "internal_error" || strings.EqualFold(raw.JudgeStatus, "internal_error"):
+		compileStatus = "error"
+		exitCode = -1
 	case isCompileErrorVerdict(verdict):
 		compileStatus = "compile_error"
 		exitCode = 1
@@ -143,17 +171,34 @@ func (c *HTTPCompilerClient) Execute(ctx context.Context, req CompilerRequest) (
 		}
 	case lowerVerdict == "accepted" || lowerVerdict == "passed":
 		exitCode = 0
+	case lowerVerdict == "wrong answer" || lowerVerdict == "wrong_answer" ||
+		lowerVerdict == "presentation error" || lowerVerdict == "presentation_error":
+		exitCode = 0
 	default:
 		exitCode = 1
+	}
+	if raw.ExitCode != nil {
+		exitCode = *raw.ExitCode
 	}
 
 	return CompilerResult{
 		Stdout:             stdout,
 		Stderr:             stderr,
 		ExitCode:           exitCode,
+		Signal:             raw.Signal,
 		CompileDiagnostics: diagnostics,
 		CompileStatus:      compileStatus,
+		CompileTimeMs:      raw.CompileTimeMs,
 		ExecutionTimeMs:    raw.DurationMs,
+		PeakMemoryKB:       raw.PeakMemoryKB,
+		OutputSizeBytes:    raw.OutputSizeBytes,
+		TimeLimitMs:        raw.TimeLimitMs,
+		MemoryLimitKB:      raw.MemoryLimitKB,
+		LimitsSource:       raw.LimitsSource,
+		TerminationReason:  raw.TerminationReason,
+		VerdictSource:      raw.VerdictSource,
+		JudgeStatus:        raw.JudgeStatus,
+		RunnerStatus:       raw.RunnerStatus,
 		ExecutionStatus:    verdict,
 		Verdict:            verdict,
 		PassedCount:        raw.PassedCount,

@@ -252,16 +252,21 @@ func (h *SubmissionHandler) AnalyzeSubmission(w http.ResponseWriter, r *http.Req
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"submission_id":      id,
-		"analysis_status":    analysis.AnalysisStatus,
-		"error_annotations":  analysis.Annotations,
-		"owen_rag":           analysis.OwenReport,
-		"current_label":      analysis.CurrentLabel,
-		"label_source":       analysis.LabelSource,
-		"final_label":        analysis.FinalLabel,
-		"final_label_source": analysis.FinalLabelSource,
-		"consensus_label":    analysis.ConsensusLabel,
-		"consensus_status":   analysis.ConsensusStatus,
-		"owen_status":        analysis.OwenStatus,
+		"submission_id":          id,
+		"analysis_status":        analysis.AnalysisStatus,
+		"error_annotations":      analysis.Annotations,
+		"owen_rag":               analysis.OwenReport,
+		"current_label":          analysis.CurrentLabel,
+		"label_source":           analysis.LabelSource,
+		"final_label":            analysis.FinalLabel,
+		"final_diagnostic_label": analysis.FinalDiagnosticLabel,
+		"final_label_source":     analysis.FinalLabelSource,
+		"consensus_label":        analysis.ConsensusLabel,
+		"consensus_status":       analysis.ConsensusStatus,
+		"owen_status":            analysis.OwenStatus,
+		"owen_prediction":        analysis.OwenPrediction,
+		"owen_analysis_status":   analysis.OwenAnalysisStatus,
+		"owen_evidence_summary":  analysis.OwenEvidenceSummary,
+		"hide_model_predictions": analysis.HideModelPredictions,
 	})
 }

@@ -30,7 +30,8 @@ const submissionSelectColumns = `id, user_id, source_code, language, problem_id,
 		execution_verdict, astnn_label, codebert_label, classifier_label,
 		consensus_label, consensus_status, final_label, final_label_source,
 		current_label, label_source, label_updated_at, model_predictions_json,
-		owen_label, owen_status, owen_updated_at, owen_result_json, created_at`
+		owen_label, owen_prediction, owen_status, owen_analysis_status,
+		owen_evidence_summary, final_diagnostic_label, owen_updated_at, owen_result_json, created_at`
 
 // GetByRequestIDForUser returns an existing submission for (userID, requestID) if present.
 func (r *SubmissionRepository) GetByRequestIDForUser(ctx context.Context, userID int64, requestID string) (models.Submission, error) {
@@ -154,6 +155,7 @@ func (r *SubmissionRepository) UpdateResultWithPipeline(ctx context.Context, p S
 			     consensus_label = ?,
 			     consensus_status = ?,
 			     final_label = CASE WHEN final_label_source = 'OWEN' OR label_source = 'owen' THEN final_label ELSE ? END,
+			     final_diagnostic_label = CASE WHEN final_label_source = 'OWEN' OR label_source = 'owen' THEN final_diagnostic_label ELSE ? END,
 			     final_label_source = CASE WHEN final_label_source = 'OWEN' OR label_source = 'owen' THEN final_label_source ELSE ? END,
 			     current_label = CASE WHEN label_source = 'owen' THEN current_label ELSE ? END,
 			     label_source = CASE WHEN label_source = 'owen' THEN label_source ELSE ? END,
@@ -167,7 +169,7 @@ func (r *SubmissionRepository) UpdateResultWithPipeline(ctx context.Context, p S
 			p.Status, p.CompileStatus, p.AnalysisResult, p.ErrorSummary, p.ModelVersion,
 			p.ExecutionVerdict, p.ASTNNLabel, p.CodeBERTLabel, p.ClassifierLabel,
 			p.ConsensusLabel, p.ConsensusStatus,
-			p.FinalLabel, p.FinalLabelSource,
+			p.FinalLabel, p.FinalLabel, p.FinalLabelSource,
 			p.CurrentLabel, p.LabelSource, p.CurrentLabel, p.FinalLabel,
 			p.ModelPredictionsJSON, p.SubmissionID, p.UserID,
 		)
@@ -698,7 +700,11 @@ func scanSubmissionRow(s rowScanner) (models.Submission, error) {
 		&labelUpdatedAt,
 		&modelPredictionsJSON,
 		&sub.OwenLabel,
+		&sub.OwenPrediction,
 		&sub.OwenStatus,
+		&sub.OwenAnalysisStatus,
+		&sub.OwenEvidenceSummary,
+		&sub.FinalDiagnosticLabel,
 		&owenUpdatedAt,
 		&owenResultJSON,
 		&sub.CreatedAt,
@@ -733,5 +739,11 @@ func scanSubmissionRow(s rowScanner) (models.Submission, error) {
 	}
 	sub.ModelPredictions = json.RawMessage(modelPredictionsJSON)
 	sub.OwenResult = json.RawMessage(owenResultJSON)
+	switch strings.ToLower(strings.TrimSpace(sub.OwenPrediction)) {
+	case "wrong_answer", "runtime_error", "time_limit_exceeded":
+		sub.HideModelPredictions = true
+	default:
+		sub.HideModelPredictions = false
+	}
 	return sub, nil
 }

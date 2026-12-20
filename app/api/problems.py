@@ -29,6 +29,7 @@ from app.services.dataset_loader import (
     extract_title,
     valid_problem_id,
 )
+from app.services.problem_constraints import resolve_problem_limits
 from app.services.testcase_loader import (
     get_display_test_cases,
     resolve_test_cases,
@@ -73,6 +74,14 @@ def api_problem_list() -> dict[str, object]:
     return {"problems": problem_ids}
 
 
+@router.get("/api/problems/{problem_id}/limits")
+def api_problem_limits(problem_id: str) -> dict[str, Any]:
+    """Return time_limit (ms) and memory_limit (KB) for a problem ID with safe fallback."""
+    if not valid_problem_id(problem_id):
+        raise HTTPException(status_code=400, detail="Invalid problem ID format (expected pXXXXX)")
+    return resolve_problem_limits(problem_id, metadata_dir=CODE_NET_METADATA)
+
+
 @router.get("/api/problem/{problem_id}")
 def api_problem_detail(problem_id: str) -> dict[str, Any]:
     """Return problem description HTML, test cases, and an accepted solution."""
@@ -99,6 +108,7 @@ def api_problem_detail(problem_id: str) -> dict[str, Any]:
     )
     display_cases = get_display_test_cases(resolution)
     accepted_solution = load_accepted_solution(problem_id)
+    limits = resolve_problem_limits(problem_id, metadata_dir=CODE_NET_METADATA)
 
     response: dict[str, Any] = {
         "problem_id": problem_id,
@@ -109,6 +119,13 @@ def api_problem_detail(problem_id: str) -> dict[str, Any]:
         "test_case_source": resolution.source,
         "total_test_cases": len(resolution.cases),
         "accepted_solution": accepted_solution,
+        "time_limit_ms": limits["time_limit_ms"],
+        "memory_limit_kb": limits["memory_limit_kb"],
+        "time_limit_unit": limits["time_limit_unit"],
+        "memory_limit_unit": limits["memory_limit_unit"],
+        "time_limit_display": limits["time_limit_display"],
+        "memory_limit_display": limits["memory_limit_display"],
+        "limits_source": limits["source"],
     }
     if not resolution.cases:
         response["test_case_error"] = (
