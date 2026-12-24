@@ -139,7 +139,7 @@ class TwoStageLabelingTests(unittest.TestCase):
                 source_code="int main() { return 0; }",
             )
 
-        self.assertIsNone(validated.primary_label)
+        self.assertEqual(validated.primary_label, "unknown")
         self.assertTrue(any("unknown primary_label" in warning for warning in warnings))
 
     def test_detailed_syntax_labels_normalize_to_approved_syntax_error(self) -> None:

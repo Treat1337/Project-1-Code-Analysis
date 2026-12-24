@@ -65,7 +65,7 @@ backend/
 │   ├── repositories/           # Truy vấn SQLite: user_repo, session_repo, submission_repo, error_annotation_repo
 │   ├── routes/routes.go        # Đăng ký toàn bộ HTTP routes và chuỗi middleware
 │   └── services/
-│       ├── auth_service.go     # Hash mật khẩu (bcrypt), tạo/xác thực session token (SHA-256/HMAC)
+│       ├── auth_service.go     # Hash mật khẩu (Argon2id), tạo/xác thực session token (HMAC-SHA256/SHA-256)
 │       ├── code_service.go     # Điều phối Run, Submit, AI Analysis, lưu DB và đồng thuận nhãn
 │       ├── compiler_client.go  # HTTP client gọi FastAPI /api/run
 │       ├── ai_client.go        # HTTP client gọi FastAPI /api/models/predict
@@ -84,8 +84,8 @@ backend/
 | `internal/config/config.go` | Cấu hình | Đọc `backend/.env` và biến môi trường (server, SQLite, cookie, rate limit, URL/timeout cho Compiler & AI Service). |
 | `internal/routes/routes.go` | Định tuyến API | Gắn toàn bộ endpoint `/healthz`, `/api/health`, `/api/auth/*`, `/api/code/*`, `/api/submissions/*`, `/api/account/*` với middleware `RequireAuth`, `CSRFProtect`, `RateLimiter`, `CORS`, `Logging`. |
 | `internal/database/sqlite.go` | SQLite Driver & Tx | Cấu hình `WAL`, `foreign_keys=ON`, `synchronous=NORMAL`, `busy_timeout=5000`, pool tối đa 4 kết nối và retry khi gặp `SQLITE_BUSY`. |
-| `internal/database/migrate.go` | Migration tự động | Chạy tuần tự `001`..`008` từ `migrations.FS` và ghi vào bảng `schema_migrations`. |
-| `internal/services/auth_service.go` | Xác thực & Session | Băm mật khẩu với `golang.org/x/crypto/bcrypt`, tạo session token ngẫu nhiên và lưu `token_hash` vào bảng `sessions`. |
+| `internal/database/migrate.go` | Migration tự động | Chạy tuần tự `001`..`011` từ `migrations.FS` và ghi vào bảng `schema_migrations` (`12` bảng nghiệp vụ). |
+| `internal/services/auth_service.go` | Xác thực & Session | Băm mật khẩu với Argon2id (`golang.org/x/crypto/argon2`, `m=64 MiB, t=3, p=2`), tạo session token ngẫu nhiên và lưu `token_hash` (HMAC-SHA256 nếu có pepper, hoặc SHA-256) vào bảng `sessions`. |
 | `internal/services/code_service.go` | Điều phối Run/Submit/AI | Gọi `CompilerClient` và `AIClient`, tính `ConsensusLabel`/`ConsensusStatus`, lưu `submissions` và `error_annotations`. |
 | `internal/services/compiler_client.go` | Giao tiếp Compiler | Gửi HTTP POST tới `COMPILER_SERVICE_URL` + `COMPILER_RUN_PATH` (mặc định `http://127.0.0.1:8000/api/run`). |
 | `internal/services/ai_client.go` | Giao tiếp AI Service | Gửi HTTP POST tới `AI_SERVICE_URL` + `AI_PREDICT_PATH` (mặc định `http://127.0.0.1:8001/api/models/predict`). |
@@ -96,7 +96,7 @@ backend/
 
 1. **Xác thực & Session:**
    - Client gọi `GET /api/auth/csrf` để nhận CSRF cookie (`ca_csrf`).
-   - Khi đăng nhập (`POST /api/auth/login`), server kiểm tra mật khẩu bcrypt, tạo session lưu vào bảng `sessions` và trả HttpOnly cookie (`ca_session`).
+   - Khi đăng nhập (`POST /api/auth/login`), server kiểm tra mật khẩu Argon2id, tạo session lưu vào bảng `sessions` và trả HttpOnly cookie (`ca_session`).
    - Các request thay đổi trạng thái (`POST`/`PUT`/`DELETE`) đi qua `CSRFProtect` và `RequireAuth`.
 2. **Luồng Submit (`POST /api/code/submit`):**
    - `CodeHandler.Submit` kiểm tra hợp lệ `problem_id` (`^p\d{5}$`), độ dài code (`MAX_CODE_BYTES`).
@@ -114,7 +114,7 @@ backend/
 - **Go:** phiên bản `1.23` trở lên (`go.mod`).
 - **Thư viện chính:**
   - `modernc.org/sqlite v1.34.4` (pure-Go SQLite driver, không cần CGO).
-  - `golang.org/x/crypto v0.31.0` (băm mật khẩu bcrypt).
+  - `golang.org/x/crypto v0.31.0` (băm mật khẩu Argon2id).
 - **Dịch vụ phụ thuộc khi vận hành đầy đủ:**
   - Compiler Service (`server.py` / `app.main:app` trên cổng `8000`).
   - AI Service (`app.main:app` trên cổng `8001`).

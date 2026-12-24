@@ -81,6 +81,21 @@ func (r *SessionRepository) DeleteByTokenHash(ctx context.Context, tokenHash str
 	return nil
 }
 
+// DeleteByUserIDExceptTokenHash revokes all sessions for a user except keepTokenHash.
+// If keepTokenHash is empty, all sessions for that user are revoked.
+func (r *SessionRepository) DeleteByUserIDExceptTokenHash(ctx context.Context, userID int64, keepTokenHash string) error {
+	var err error
+	if keepTokenHash == "" {
+		_, err = r.db.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ?`, userID)
+	} else {
+		_, err = r.db.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?`, userID, keepTokenHash)
+	}
+	if err != nil {
+		return fmt.Errorf("revoke other user sessions: %w", err)
+	}
+	return nil
+}
+
 // DeleteExpired removes all expired sessions.
 func (r *SessionRepository) DeleteExpired(ctx context.Context, now time.Time) (int64, error) {
 	res, err := r.db.ExecContext(ctx, `DELETE FROM sessions WHERE expires_at <= ?`, now.UTC())

@@ -136,8 +136,9 @@ func (s *AuthService) Login(ctx context.Context, identifier, password string) (m
 	return user.ToResponse(), rawToken, expiresAt, nil
 }
 
-// ChangePassword verifies currentPassword, validates newPassword, and updates the user's Argon2id hash.
-func (s *AuthService) ChangePassword(ctx context.Context, userID int64, currentPassword, newPassword string) error {
+// ChangePassword verifies currentPassword, validates newPassword, updates the user's Argon2id hash,
+// and revokes all other active sessions (keeping currentRawToken if provided).
+func (s *AuthService) ChangePassword(ctx context.Context, userID int64, currentPassword, newPassword string, currentRawToken ...string) error {
 	if currentPassword == "" {
 		return ErrInvalidCredentials
 	}
@@ -162,7 +163,14 @@ func (s *AuthService) ChangePassword(ctx context.Context, userID int64, currentP
 	if err != nil {
 		return fmt.Errorf("hash password: %w", err)
 	}
-	return s.users.UpdatePasswordHash(ctx, userID, newHash)
+	if err := s.users.UpdatePasswordHash(ctx, userID, newHash); err != nil {
+		return err
+	}
+	keepHash := ""
+	if len(currentRawToken) > 0 && strings.TrimSpace(currentRawToken[0]) != "" {
+		keepHash = s.HashToken(strings.TrimSpace(currentRawToken[0]))
+	}
+	return s.sessions.DeleteByUserIDExceptTokenHash(ctx, userID, keepHash)
 }
 
 // Logout revokes the session associated with rawToken.

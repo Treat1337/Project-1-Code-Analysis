@@ -4,6 +4,7 @@ and Per-Label RAG Document Management APIs.
 """
 from __future__ import annotations
 
+import hmac
 import os
 from typing import Any, Literal
 
@@ -38,14 +39,21 @@ router = APIRouter()
 
 
 def require_admin(request: Request) -> dict[str, Any]:
-    """Authenticate caller from session cookie/header and enforce admin role."""
-    token = (
-        request.cookies.get("ca_session")
-        or request.headers.get("X-Session-Token")
-        or ""
-    )
-    if not token and request.headers.get("Authorization", "").startswith("Bearer "):
-        token = request.headers["Authorization"][7:].strip()
+    """Authenticate caller from session cookie/header, enforce CSRF for cookie writes, and enforce admin role."""
+    cookie_token = request.cookies.get("ca_session") or ""
+    header_token = request.headers.get("X-Session-Token") or ""
+    auth_header = request.headers.get("Authorization", "")
+    bearer_token = auth_header[7:].strip() if auth_header.startswith("Bearer ") else ""
+
+    token = cookie_token or header_token or bearer_token
+    using_cookie_auth = bool(cookie_token) and not header_token and not bearer_token
+
+    req_method = str(getattr(request, "scope", {}).get("method", "")).upper()
+    if using_cookie_auth and req_method in {"POST", "PUT", "PATCH", "DELETE"}:
+        csrf_cookie = request.cookies.get("ca_csrf") or ""
+        csrf_header = request.headers.get("X-CSRF-Token") or ""
+        if not csrf_cookie or not csrf_header or not hmac.compare_digest(csrf_header, csrf_cookie):
+            raise HTTPException(status_code=403, detail="Invalid CSRF token")
 
     user = resolve_user_from_session_token(token)
     if not user:

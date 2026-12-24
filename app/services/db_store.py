@@ -8,6 +8,8 @@ sessions, submissions).
 from __future__ import annotations
 
 import hashlib
+import hmac
+import os
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -178,7 +180,16 @@ def resolve_user_from_session_token(
     """
     if not raw_token or not raw_token.strip():
         return None
-    token_hash = hashlib.sha256(raw_token.strip().encode("utf-8")).hexdigest()
+    raw_clean = raw_token.strip()
+    pepper = os.getenv("SESSION_TOKEN_PEPPER", "").strip()
+    if pepper:
+        token_hash = hmac.new(
+            pepper.encode("utf-8"),
+            raw_clean.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+    else:
+        token_hash = hashlib.sha256(raw_clean.encode("utf-8")).hexdigest()
     with db_session(db_path) as conn:
         has_sessions = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions'"

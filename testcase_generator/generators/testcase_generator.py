@@ -182,7 +182,32 @@ class DeterministicTestcaseGenerator:
             ]
         )
 
-        unique = self._deduplicate_cases(candidates, target=10)
+        # Chọn ứng viên theo hạn mức từng nhóm (2 normal, 2 boundary, 2 edge, 3 random, 1 stress)
+        quotas = [("normal", 2), ("boundary", 2), ("edge", 2), ("random", 3), ("stress", 1)]
+        unique: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for kind, limit in quotas:
+            picked = 0
+            for item in candidates:
+                if item["type"] != kind:
+                    continue
+                stdin = item["stdin"].strip()
+                if stdin and stdin not in seen:
+                    seen.add(stdin)
+                    unique.append({"type": kind, "stdin": stdin})
+                    picked += 1
+                    if picked >= limit:
+                        break
+
+        # Nếu nhóm nào thiếu mẫu duy nhất, lấy bù từ các ứng viên còn lại chưa trùng
+        if len(unique) < 10:
+            for item in candidates:
+                stdin = item["stdin"].strip()
+                if stdin and stdin not in seen:
+                    seen.add(stdin)
+                    unique.append({"type": item["type"], "stdin": stdin})
+                    if len(unique) >= 10:
+                        break
         index = 1
         while len(unique) < 10:
             filler = f"{random_word(max(1, length_limit - 3))}{index:03d}"[:length_limit]
@@ -302,7 +327,32 @@ class DeterministicTestcaseGenerator:
             }
         )
 
-        unique = self._deduplicate_cases(candidates, target=10)
+        # Chọn ứng viên theo hạn mức từng nhóm (2 normal, 2 boundary, 2 edge, 3 random, 1 stress)
+        quotas = [("normal", 2), ("boundary", 2), ("edge", 2), ("random", 3), ("stress", 1)]
+        unique: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for kind, limit in quotas:
+            picked = 0
+            for item in candidates:
+                if item["type"] != kind:
+                    continue
+                stdin = item["stdin"].strip()
+                if stdin and stdin not in seen:
+                    seen.add(stdin)
+                    unique.append({"type": kind, "stdin": stdin})
+                    picked += 1
+                    if picked >= limit:
+                        break
+
+        # Nếu nhóm nào thiếu mẫu duy nhất, lấy bù từ các ứng viên còn lại chưa trùng
+        if len(unique) < 10:
+            for item in candidates:
+                stdin = item["stdin"].strip()
+                if stdin and stdin not in seen:
+                    seen.add(stdin)
+                    unique.append({"type": item["type"], "stdin": stdin})
+                    if len(unique) >= 10:
+                        break
 
         # Fallback nếu miền [minimum, maximum] quá hẹp dẫn đến chưa đủ 10 testcase khác nhau
         attempts = 0

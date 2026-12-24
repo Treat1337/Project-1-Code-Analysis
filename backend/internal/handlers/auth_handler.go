@@ -154,7 +154,11 @@ func (h *AuthHandler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.auth.ChangePassword(r.Context(), user.ID, req.CurrentPassword, req.NewPassword); err != nil {
+	currentToken := ""
+	if cookie, err := r.Cookie(h.cfg.CookieName); err == nil {
+		currentToken = cookie.Value
+	}
+	if err := h.auth.ChangePassword(r.Context(), user.ID, req.CurrentPassword, req.NewPassword, currentToken); err != nil {
 		switch {
 		case errors.Is(err, services.ErrInvalidCredentials):
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "current password is incorrect"})

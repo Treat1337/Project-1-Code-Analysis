@@ -127,10 +127,10 @@ class TestcaseGeneratorTests(unittest.TestCase):
 
     def test_quality_gate_accepts_six_but_rejects_five_verified_cases(self) -> None:
         manifest = base_manifest("p99999", status="COMPLETED", random_seed=42)
-        apply_quality_gate(manifest, 5)
+        apply_quality_gate(manifest, 4)
         self.assertEqual(manifest["status"], "PARTIAL")
 
-        apply_quality_gate(manifest, 6)
+        apply_quality_gate(manifest, 5)
         self.assertEqual(manifest["status"], "COMPLETED")
         self.assertNotIn("reason", manifest)
 

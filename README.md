@@ -200,7 +200,7 @@ Mở trình duyệt tại: **http://127.0.0.1:8000**
 
 - Yêu cầu đăng nhập.
 - Nhấn nút **Submit** → code được gửi tới Go Backend.
-- Go Backend gọi Compiler và AI Service song song.
+- Go Backend gọi Compiler trước, rồi chỉ gọi AI Service tuần tự khi verdict thuộc nhóm `WA` / `RE` / `TLE`.
 - **Kết quả được lưu vào SQLite** theo tài khoản.
 - Hiển thị: kết quả biên dịch, phân tích ASTNN + CodeBERT + CodeClassifier, tóm tắt lỗi.
 
@@ -374,7 +374,7 @@ Code_Analysis/
 │   │   ├── repositories/
 │   │   ├── routes/
 │   │   └── services/
-│   ├── migrations/             # SQL migrations (001–007)
+│   ├── migrations/             # SQL migrations (001–011) + 1 rollback
 │   ├── tests/                  # Integration tests
 │   ├── data/                   # SQLite database (tự tạo)
 │   ├── backups/                # Backup tự động
