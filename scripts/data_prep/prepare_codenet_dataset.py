@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 for stream in (sys.stdout, sys.stderr):
@@ -19,7 +19,7 @@ for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8", errors="replace")
 
 from app.services.code_preprocessing import clean_cpp_code, is_corrupted_code
-from scripts.codenet_dataset import (
+from scripts.data_prep.codenet_dataset import (
     STATUS_LABELS,
     _load_problem_context,
     compute_code_hashes,

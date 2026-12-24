@@ -20,7 +20,7 @@ from app.services.code_preprocessing import (
     clean_cpp_code,
     extract_cpp_static_features,
 )
-from scripts.codenet_dataset import format_model_text
+from scripts.data_prep.codenet_dataset import format_model_text
 
 _CODE_TAG_RE = re.compile(r"<CODE>\s*([\s\S]*?)\s*</CODE>")
 

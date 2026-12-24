@@ -24,8 +24,8 @@ from app.services.problem_catalog import (
 )
 from app.services.retrieval import KnowledgeBase
 from app.services.runner import RunnerUnavailable, analyze_cpp
-from scripts.prepare_codenet_dataset import export_dataset
-from scripts.codenet_dataset import load_examples as load_codenet_examples
+from scripts.data_prep.prepare_codenet_dataset import export_dataset
+from scripts.data_prep.codenet_dataset import load_examples as load_codenet_examples
 
 
 class RetrievalTests(unittest.TestCase):

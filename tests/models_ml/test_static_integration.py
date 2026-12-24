@@ -30,7 +30,7 @@ from app.services.codebert_model import (
     CodeBERTWithStaticFeatures,
     TrainedCodeBERTModel,
 )
-from scripts.torch_datasets import (
+from scripts.data_prep.torch_datasets import (
     ASTNNDataset,
     CodeBERTDataset,
     collate_astnn_batch,

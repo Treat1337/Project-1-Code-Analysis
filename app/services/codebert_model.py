@@ -19,7 +19,7 @@ from app.services.problem_constraints import (
     load_problem_metadata_map,
     resolve_problem_context,
 )
-from scripts.codenet_dataset import format_model_text
+from scripts.data_prep.codenet_dataset import format_model_text
 
 CODEBERT_MODEL = "microsoft/codebert-base"
 CODEBERT_BASELINE_VERSION = "codebert-v1-baseline"

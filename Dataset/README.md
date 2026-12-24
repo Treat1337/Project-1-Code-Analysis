@@ -1,8 +1,128 @@
 # Dataset
-Dự án sử dụng **Project CodeNet**, bộ dữ liệu mã nguồn quy mô lớn được nghiên cứu và phát triển bởi IBM.
-This project utilizes **Project CodeNet**, a large-scale code dataset developed and released by IBM.
 
-Vui lòng tải Dataset từ nguồn cung cấp chính thức, sau đó giải nén và đặt toàn bộ dữ liệu vào thư mục này để phục vụ quá trình tiền xử lý dữ liệu, huấn luyện và đánh giá mô hình AI.
-Please download the dataset from its official source, then extract and place the dataset files in this directory for data preprocessing, AI model training, and evaluation.
+[Tiếng Việt](#tiếng-việt) | [English](#english)
 
-GitHub Repository: https://github.com/IBM/Project_CodeNet
+---
+
+## Tiếng Việt
+
+### 1. Giới thiệu & Nguồn tải
+
+Dự án sử dụng **Project CodeNet**, bộ dữ liệu mã nguồn quy mô lớn do IBM nghiên cứu và phát hành (~14 triệu mẫu mã nguồn, hơn 500 triệu dòng lệnh, hơn 50 ngôn ngữ lập trình và hơn 4.000 bài toán thuật toán từ Aizu Online Judge và AtCoder). Dự án khai thác chuyên sâu **phân tập C++** cùng kho tri thức bổ trợ nội bộ để phục vụ cả quy trình huấn luyện/đánh giá AI lẫn vận hành hệ thống Web IDE chấm bài trực tuyến.
+
+- **GitHub Repository:** https://github.com/IBM/Project_CodeNet
+- **Cách thiết lập:** Tải bộ dữ liệu từ nguồn chính thức ở trên, giải nén và đặt vào thư mục `Dataset/Project_CodeNet/` trước khi chạy các kịch bản tiền xử lý, huấn luyện hoặc khởi chạy hệ thống Web.
+
+### 2. Cấu trúc thư mục
+
+```text
+Dataset/
+├── README.md
+├── knowledge.json                 # Kho tài liệu kiến thức lỗi phục vụ truy xuất (TF-IDF / Label-based RAG)
+├── TestCase/                      # 428 thư mục bộ kiểm thử (input/output) dùng cho chạy thử & chấm bài
+├── Project_CodeNet/
+│   ├── data/                      # Mã nguồn bài nộp theo từng mã đề (p00000, p00001, ...)
+│   ├── metadata/                  # 4.054 tệp CSV (p*.csv): problem_id, user_id, ngôn ngữ, verdict, cpu_time, memory, code_size...
+│   ├── problem_descriptions/      # 3.999 tệp mô tả đề bài định dạng HTML (đề bài, ràng buộc, input/output mẫu)
+│   └── derived/                   # Dữ liệu bổ trợ sẵn có (benchmarks, duplicates, input_output)
+└── <các tệp CSV sau tiền xử lý>   # Sinh ra cục bộ (không có sẵn trong bản tải gốc), ví dụ:
+                                   # codenet_cpp_master.csv, codenet_config_a.csv, codenet_config_b.csv,
+                                   # codenet_verdicts.csv, codenet_verdicts_smoke.csv
+```
+
+> Lưu ý: Tùy bố cục mã nguồn hiện tại của repo, các script lọc và chuẩn bị dữ liệu C++ nằm trong `scripts/` hoặc bên trong `Dataset/Project_CodeNet/`.
+
+### 3. Quy mô & Phân bố nhãn C++ gốc
+
+Kết quả kiểm kê trên **4.054** tệp metadata C++ ghi nhận tổng cộng **8.008.527** bản ghi bài nộp với phân bố trạng thái (verdict) tự nhiên mất cân bằng rõ rệt:
+
+| Verdict gốc | Số lượng mẫu | Tỷ lệ |
+| :--- | ---: | ---: |
+| `Accepted` | 4.353.049 | 54,36% |
+| `Wrong Answer` | 2.571.284 | 32,11% |
+| `Compile Error` | 376.053 | 4,70% |
+| `Runtime Error` | 339.670 | 4,24% |
+| `Time Limit Exceeded` | 326.340 | 4,07% |
+| `WA: Presentation Error` | 26.449 | 0,33% |
+| `Memory Limit Exceeded` | 14.637 | 0,18% |
+| `Output Limit Exceeded` | 778 | 0,01% |
+| Lỗi chấm / nội bộ khác | 267 | 0,00% |
+
+### 4. Tác dụng trong tiền xử lý, huấn luyện & đánh giá AI
+
+- **Chuẩn hóa dữ liệu & chống rò rỉ (Data Leakage):**
+  - Tiền xử lý làm sạch mã nguồn C++ (loại comment, chuẩn hóa dòng trống, `strip_cpp_boilerplate`) và khử trùng lặp hai mức bằng mã băm `raw_hash` và `normalized_hash` (đảm bảo `hash_overlap = 0`).
+  - Trích xuất **16 đặc trưng tĩnh C++** (số vòng lặp, độ sâu lồng vòng lặp, kích thước cấp phát mảng theo `log1p`, đệ quy, tối ưu nhập/xuất nhanh, độ phức tạp vòng...) cùng khối ràng buộc đề bài `<PROBLEM_CONSTRAINTS>` từ `problem_descriptions/*.html`.
+  - Áp dụng chia tập tách biệt bài toán (`unseen_problem` / `problem-disjoint`) bằng `GroupShuffleSplit` theo `problem_id` tỷ lệ **70% Train / 15% Val / 15% Test** (`problem_overlap = 0`), kết hợp `class_weight="balanced"` nhằm đánh giá trung thực khả năng tổng quát hóa trên đề bài mới.
+- **Tạo các tập dữ liệu chuẩn hóa phục vụ thực nghiệm:**
+  - `codenet_cpp_master.csv`: **11.981** mẫu sạch trên **3.774** bài toán (lấy mẫu phân tầng 12.000 ứng viên, tối đa 25 bài/đề, `seed=42`, loại 19 mẫu rỗng/trùng/lỗi định dạng).
+  - Các cấu hình suy xuất từ dữ liệu chuẩn: bộ **5 lớp** đang triển khai (`models/`, 10.026 mẫu: 7.253 Train / 959 Val / 1.814 Test), **Config A** nhị phân (`accepted` / `defective`, 11.437 mẫu), **Config B** 3 lớp (`accepted` / `wrong_answer` / `runtime_or_tle`, 11.310 mẫu), và nhánh mở rộng **`ai_only`** 3 lớp lỗi (`wrong_answer`, `runtime_error`, `time_limit_exceeded`).
+
+### 5. Tác dụng hỗ trợ hệ thống Web
+
+- **Ngân hàng đề bài cho Web IDE:** Các tệp HTML trong `problem_descriptions/` và thông tin `metadata/` được dịch vụ FastAPI Judge (`:8000`) nạp và chuyển qua Go Backend (`:8080`) để hiển thị danh sách bài tập, mô tả đề, ràng buộc thời gian/bộ nhớ và dữ liệu vào/ra mẫu trên giao diện `index.html` (ví dụ bài `p00001` — *List of Top 3 Hills*).
+- **Chấm bài & chạy thử tự động (`Run` / `Submit`):** Bộ kiểm thử trong `TestCase/` và `derived/input_output/` phục vụ biên dịch (`g++ -std=c++17`) và chạy mã nguồn cô lập trong **Docker Sandbox**, tách bạch luồng `Run` (chạy thử stdin tùy chỉnh, không lưu lịch sử) và `Submit` (chấm toàn bộ test case, trả về **8 nhãn Official Verdict**).
+- **Hỗ trợ phản hồi học tập chuyên sâu (Owen + Label-based RAG):** Kho mã nguồn trong `data/` cung cấp các bài mẫu tương đồng kết hợp với `knowledge.json` (18 nhãn chẩn đoán chuẩn) để mô hình cục bộ **Owen** (`qwen3.5:4b` qua Ollama) giải thích nguyên nhân lỗi bằng ngôn ngữ tự nhiên dựa trên bằng chứng thực thi.
+- **Xác thực test case do AI sinh ra:** Các bài nộp `Accepted` từ Project CodeNet đóng vai trò chương trình tham chiếu để kiểm tra định dạng, khả năng thực thi và khả năng phân biệt code đúng/sai đối với test case sinh tự động.
+- **Lưu trữ tiến độ & thống kê người dùng:** Thông tin bài toán và kết quả chấm xác thực là nguồn dữ liệu nền cho lịch sử nộp bài và biểu đồ phân bố lỗi cá nhân trên trang **My Account** (lưu trong SQLite).
+
+### 6. Lưu ý & Giới hạn dữ liệu
+
+- **Không có sẵn phản hồi văn bản (feedback):** Project CodeNet chỉ chứa mã nguồn, metadata và verdict kỹ thuật — không kèm lời giảng giải lỗi cho sinh viên. Phần giải thích sư phạm do phân hệ Owen + RAG đảm nhận.
+- **Không có sẵn `compiler_message`:** Các tệp CSV gốc không chứa thông báo lỗi biên dịch của `g++`; trong hệ thống thực tế, lỗi biên dịch và Official Verdict luôn do `g++` / Docker Sandbox quyết định (nguyên tắc *Verdict-First*).
+- **Đánh giá ngoài miền (OOD):** Vì Project CodeNet được thu thập từ **Aizu Online Judge** và **AtCoder**, khi kiểm thử trên bộ dữ liệu ngoài (ví dụ Codeforces) cần tránh lấy lại dữ liệu từ hai nguồn trên để tránh trùng lặp.
+- **Quản lý Git & dung lượng:** Dữ liệu thô gồm hàng triệu tệp nhỏ và chiếm hàng chục GB trên đĩa; **không commit** `Dataset/Project_CodeNet/` hay các tệp CSV lớn lên Git (đã được loại trừ trong `.gitignore`).
+
+---
+
+## English
+
+### 1. Overview & Download
+
+This project utilizes **Project CodeNet**, a large-scale code dataset released by IBM (~14 million code samples, >500 million lines of code, >50 programming languages, and >4,000 algorithmic problems collected from Aizu Online Judge and AtCoder). The project focuses on the **C++ subset**, paired with an internal diagnostic knowledge base, to support both AI model training/evaluation and the online Web IDE judge platform.
+
+- **GitHub Repository:** https://github.com/IBM/Project_CodeNet
+- **Setup:** Download the dataset from the official repository above, extract it into `Dataset/Project_CodeNet/`, and keep `knowledge.json` and `TestCase/` under `Dataset/` before running preprocessing, training, or the web services.
+
+### 2. Directory Structure
+
+```text
+Dataset/
+├── README.md
+├── knowledge.json                 # Diagnostic knowledge base for TF-IDF / Label-based RAG retrieval
+├── TestCase/                      # 428 test-case directories (input/output) for execution and grading
+├── Project_CodeNet/
+│   ├── data/                      # Submission source files organized by problem ID (p00000, p00001, ...)
+│   ├── metadata/                  # 4,054 CSV files (p*.csv): IDs, language, verdict, cpu_time, memory, code_size
+│   ├── problem_descriptions/      # 3,999 HTML problem statements (constraints and sample I/O)
+│   └── derived/                   # Precomputed auxiliary artifacts (benchmarks, duplicates, input_output)
+└── <generated CSV datasets>       # Locally generated during preprocessing (not included in raw download),
+                                   # e.g., codenet_cpp_master.csv, codenet_config_a.csv, codenet_config_b.csv,
+                                   # codenet_verdicts.csv, codenet_verdicts_smoke.csv
+```
+
+### 3. Role in AI Training & Evaluation
+
+- **Raw C++ Scale & Imbalance:** Auditing the 4,054 metadata CSVs yields **8,008,527 C++ submissions** across 9 verdict categories (`Accepted` 54.36%, `Wrong Answer` 32.11%, `Compile Error` 4.70%, `Runtime Error` 4.24%, `Time Limit Exceeded` 4.07%, `Presentation Error` 0.33%, `Memory Limit Exceeded` 0.18%, `Output Limit Exceeded` 0.01%, and other internal errors <0.01%).
+- **Leakage-Free Preprocessing Pipeline:** Cleans C++ code (comment stripping, boilerplate removal), deduplicates submissions via two-level hashing (`raw_hash` and `normalized_hash`, ensuring `hash_overlap = 0`), extracts **16 static C++ complexity/allocation metrics** plus `<PROBLEM_CONSTRAINTS>` from HTML statements, and enforces **70/15/15 problem-disjoint (`unseen_problem`)** splits grouped by `problem_id` (`problem_overlap = 0`) with `class_weight="balanced"`.
+- **Standardized Datasets:** Produces `codenet_cpp_master.csv` (**11,981** clean samples across **3,774** problems; stratified cap of 25 per problem, `seed=42`) and task-specific datasets: the deployed **5-class** set (`models/`, 10,026 samples; Test = 1,814), **Config A** (binary, 11,437 samples), **Config B** (3-class, 11,310 samples), and the **3-class error-only (`ai_only`)** configuration (`wrong_answer`, `runtime_error`, `time_limit_exceeded`).
+
+### 4. Role in Web Platform Support
+
+- **Problem Bank for the Web IDE:** HTML statements (`problem_descriptions/`) and `metadata/` are served via the FastAPI Judge service (`:8000`) through the Go Backend (`:8080`) to populate the LeetCode-style Web IDE (`index.html`), including problem text, constraints, and sample I/O (e.g., `p00001`).
+- **Automated Code Execution & Grading:** `TestCase/` and `derived/input_output/` back the isolated **Docker Sandbox** (`g++ -std=c++17`) for both `Run` (custom stdin preview, not persisted) and `Submit` (full test-suite evaluation returning the **8 Official Verdicts**).
+- **Deep Error Diagnosis & RAG Feedback:** `data/` supplies similar C++ reference submissions alongside `knowledge.json` (18 diagnostic labels) for **Owen** (`qwen3.5:4b` via Ollama) to generate evidence-grounded natural-language explanations.
+- **Test Case Validation & User Analytics:** `Accepted` submissions serve as reference solutions to validate AI-generated test cases, while problems and verified verdicts feed submission history and per-user error statistics on the **My Account** page (SQLite).
+
+### 5. Limitations & Notes
+
+- **No Built-In Natural-Language Feedback:** Project CodeNet provides execution verdicts and metadata only — not pedagogical explanations (handled by Owen + Label-based RAG).
+- **No Raw Compiler Diagnostics:** Raw metadata CSVs do not include `g++` stderr messages; official verdicts and compile diagnostics are always produced directly by `g++` inside the Docker Sandbox (*Verdict-First*).
+- **OOD Evaluation Hygiene:** Because Project CodeNet originates from **Aizu Online Judge** and **AtCoder**, exclude those platforms when evaluating out-of-distribution generalization on external sources (e.g., Codeforces).
+- **Git & Disk Footprint:** Raw data consists of millions of small files spanning tens of GB; keep it local and ignored via `.gitignore` rather than committing it to Git.
+
+---
+
+### Trích dẫn / Citation
+
+Puri, R., Kung, D. S., Janssen, G., Zhang, W., Domeniconi, G., Zolotov, V., ... & Reiss, F. (2021). *CodeNet: A Large-Scale AI for Code Dataset for Learning a Diversity of Coding Tasks*. Proceedings of the Neural Information Processing Systems Track on Datasets and Benchmarks (NeurIPS 2021).

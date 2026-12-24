@@ -4,6 +4,7 @@ import argparse
 import csv
 import gc
 import json
+import random
 import sys
 from collections import Counter
 from pathlib import Path
@@ -26,7 +27,7 @@ from sklearn.pipeline import FeatureUnion, Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.utils.class_weight import compute_class_weight
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 for stream in (sys.stdout, sys.stderr):
     if hasattr(stream, "reconfigure"):
         stream.reconfigure(encoding="utf-8", errors="replace")
@@ -35,7 +36,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from app.services.classifier import CppStaticMetricsExtractor, build_classifier_pipeline
 from app.services.code_preprocessing import CPP_TOKEN_PATTERN, extract_cpp_static_features
-from scripts.codenet_dataset import (
+from scripts.data_prep.codenet_dataset import (
     DiskBackedCodeNetDataset,
     VALID_BALANCE_STRATEGIES,
     VALID_EVAL_MODES,
@@ -49,7 +50,7 @@ from scripts.codenet_dataset import (
     split_dataset_indices,
     summarize_split,
 )
-from scripts.evaluation_utils import (
+from scripts.evaluation.evaluation_utils import (
     build_confused_pair_report,
     check_low_recall_warnings,
     compute_inv_sqrt_class_weights,
@@ -127,6 +128,63 @@ def _to_text(sample: dict[str, str]) -> str:
     )
 
 
+def _stratified_sample_indices(
+    indices: list[int],
+    examples: list[dict[str, Any]],
+    max_samples: int,
+    seed: int,
+) -> tuple[list[int], dict[str, int], dict[str, int]]:
+    """Deterministically subsample indices while preserving label proportions and rare labels."""
+    before_dist = compute_label_distribution(indices, examples)
+    if max_samples <= 0 or len(indices) <= max_samples:
+        return list(indices), before_dist, before_dist
+
+    by_label: dict[str, list[int]] = {}
+    for idx in indices:
+        lbl = examples[idx]["label"]
+        by_label.setdefault(lbl, []).append(idx)
+
+    total = len(indices)
+    quotas: dict[str, int] = {}
+    for lbl, bucket in by_label.items():
+        min_keep = min(len(bucket), 2)
+        prop = int(round(len(bucket) / total * max_samples))
+        quotas[lbl] = max(min_keep, min(len(bucket), prop))
+
+    diff = sum(quotas.values()) - max_samples
+    if diff > 0:
+        for lbl in sorted(quotas, key=lambda k: quotas[k], reverse=True):
+            if diff <= 0:
+                break
+            min_keep = min(len(by_label[lbl]), 2)
+            reducible = max(0, quotas[lbl] - min_keep)
+            take = min(diff, reducible)
+            quotas[lbl] -= take
+            diff -= take
+    elif diff < 0:
+        need = -diff
+        for lbl in sorted(quotas, key=lambda k: len(by_label[k]) - quotas[k], reverse=True):
+            if need <= 0:
+                break
+            room = len(by_label[lbl]) - quotas[lbl]
+            add = min(need, room)
+            quotas[lbl] += add
+            need -= add
+
+    rng = random.Random(seed)
+    selected: list[int] = []
+    for lbl in sorted(by_label):
+        bucket = by_label[lbl]
+        q = quotas[lbl]
+        if q >= len(bucket):
+            selected.extend(bucket)
+        else:
+            selected.extend(rng.sample(bucket, q))
+    selected.sort()
+    after_dist = compute_label_distribution(selected, examples)
+    return selected, before_dist, after_dist
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Train Token TF-IDF + Static C++ Metrics + Logistic Regression classifier."
@@ -179,6 +237,18 @@ def main() -> None:
         type=int,
         default=2,
         help="Number of passes over chunks for SGDClassifier partial_fit (default: 2)",
+    )
+    parser.add_argument(
+        "--max-train-samples",
+        type=int,
+        default=0,
+        help="Optional stratified cap on train split indices after splitting (preserves val/test splits).",
+    )
+    parser.add_argument(
+        "--max-val-samples",
+        type=int,
+        default=0,
+        help="Optional stratified cap on val split indices after splitting (preserves test split).",
     )
     parser.add_argument(
         "--time-budget-sec",
@@ -258,6 +328,39 @@ def main() -> None:
         eval_mode=args.eval_mode,
         subset_indices=kept_indices,
     )
+    stratified_meta: dict[str, Any] = {}
+    if args.max_train_samples > 0 and len(raw_train_idx) > args.max_train_samples:
+        raw_train_idx, tr_before, tr_after = _stratified_sample_indices(
+            raw_train_idx, examples, args.max_train_samples, args.seed
+        )
+        stratified_meta["train_sampling"] = {
+            "target_max": args.max_train_samples,
+            "seed": args.seed,
+            "before": tr_before,
+            "after": tr_after,
+            "selected_count": len(raw_train_idx),
+        }
+        print(
+            f"Classifier | stratified train sampling: {sum(tr_before.values())} -> {len(raw_train_idx)} "
+            f"(before={tr_before}, after={tr_after})",
+            flush=True,
+        )
+    if args.max_val_samples > 0 and len(val_idx) > args.max_val_samples:
+        val_idx, val_before, val_after = _stratified_sample_indices(
+            val_idx, examples, args.max_val_samples, args.seed + 1
+        )
+        stratified_meta["val_sampling"] = {
+            "target_max": args.max_val_samples,
+            "seed": args.seed + 1,
+            "before": val_before,
+            "after": val_after,
+            "selected_count": len(val_idx),
+        }
+        print(
+            f"Classifier | stratified val sampling: {sum(val_before.values())} -> {len(val_idx)} "
+            f"(before={val_before}, after={val_after})",
+            flush=True,
+        )
     dist_before = compute_label_distribution(raw_train_idx, examples)
     train_idx = balance_train_indices(
         raw_train_idx, examples, seed=args.seed, strategy=args.balance_strategy
@@ -459,6 +562,7 @@ def main() -> None:
         "test_count": len(test_idx),
         "split": split_name,
         "split_summary": split_summary,
+        "stratified_sampling": stratified_meta if stratified_meta else None,
         "distribution_before_sampling": dist_before,
         "distribution_after_sampling": dist_after,
         "prediction_distribution": pred_dist,

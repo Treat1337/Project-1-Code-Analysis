@@ -9,15 +9,15 @@ import subprocess
 import sys
 from pathlib import Path
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 for stream in (sys.stdout, sys.stderr):
     if hasattr(stream, "reconfigure"):
         stream.reconfigure(encoding="utf-8", errors="replace")
 
-from scripts.codenet_dataset import prepare_dataset_cache, resolve_label_config_name
-from scripts.training_budget import (
+from scripts.data_prep.codenet_dataset import prepare_dataset_cache, resolve_label_config_name
+from scripts.training.training_budget import (
     DEFAULT_RESERVE_SEC,
     DEFAULT_TOTAL_BUDGET_SEC,
     TrainingBudgetManager,
@@ -186,7 +186,7 @@ def main() -> int:
     if not args.dataset.is_file() and not args.dataset.is_dir():
         parser.error(
             f"Không tìm thấy {args.dataset}; chạy trước "
-            "'python scripts\\prepare_codenet_dataset.py' hoặc truyền --dataset."
+            "'python scripts\\data_prep\\prepare_codenet_dataset.py' hoặc truyền --dataset."
         )
     missing_dependencies = missing_ml_dependencies()
     if missing_dependencies:
@@ -341,7 +341,7 @@ def main() -> int:
             model_args.extend(neural_args)
             if args.use_static_features:
                 model_args.append("--use-static-features")
-        command = [sys.executable, str(PROJECT_ROOT / "scripts" / script_name), *model_args]
+        command = [sys.executable, str(PROJECT_ROOT / "scripts" / "training" / script_name), *model_args]
         result = subprocess.run(command, cwd=PROJECT_ROOT, env=sub_env, check=False)
         _cleanup_resources(args.device)
         if result.returncode:

@@ -20,7 +20,7 @@ from app.services.code_preprocessing import (
     strip_cpp_boilerplate,
     summarize_problem_context,
 )
-from scripts.codenet_dataset import (
+from scripts.data_prep.codenet_dataset import (
     balance_train_indices,
     format_model_text,
     split_dataset_indices,

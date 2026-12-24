@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 from collections import Counter
 
-from scripts.codenet_dataset import (
+from scripts.data_prep.codenet_dataset import (
     apply_label_config,
     balance_train_indices,
     deduplicate_examples,

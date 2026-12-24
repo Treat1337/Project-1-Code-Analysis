@@ -34,7 +34,7 @@ from app.services.code_preprocessing import (
 from app.services.problem_constraints import load_problem_metadata_map, resolve_problem_context
 
 LOGGER = logging.getLogger(__name__)
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_LABEL_CONFIG_PATH = PROJECT_ROOT / "configs" / "label_configs.json"
 
 CORE_STATUS_LABELS = {

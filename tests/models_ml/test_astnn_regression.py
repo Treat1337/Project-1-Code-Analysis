@@ -64,7 +64,7 @@ class ASTNNRegressionTests(unittest.TestCase):
         trees = encode_ast(deep_expr, self.vocab, self.parser, allow_empty=False)
         self.assertGreater(len(trees), 0)
 
-        from scripts.train_code_models import _deserialize_ast_trees, _serialize_ast_trees
+        from scripts.training.train_code_models import _deserialize_ast_trees, _serialize_ast_trees
 
         roundtrip = _deserialize_ast_trees(_serialize_ast_trees(trees))
         self.assertEqual(roundtrip, trees)

@@ -3,20 +3,20 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from scripts.codenet_dataset import (
+from scripts.data_prep.codenet_dataset import (
     filter_indices_by_label_config,
     load_label_configs,
     resolve_label_config_name,
     split_dataset_indices,
     summarize_split,
 )
-from scripts.evaluation_utils import (
+from scripts.evaluation.evaluation_utils import (
     build_confused_pair_report,
     capture_random_state,
     restore_random_state,
     validate_checkpoint_compatibility,
 )
-from scripts.training_budget import TrainingBudgetManager
+from scripts.training.training_budget import TrainingBudgetManager
 
 
 def _make_sample_records() -> list[dict[str, str]]:

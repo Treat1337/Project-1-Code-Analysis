@@ -14,7 +14,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 for stream in (sys.stdout, sys.stderr):
@@ -70,7 +70,7 @@ from app.services.problem_constraints import (
     load_problem_metadata_map,
     resolve_problem_context,
 )
-from scripts.torch_datasets import (
+from scripts.data_prep.torch_datasets import (
     ASTNNDataset,
     CodeBERTDataset,
     LazyASTNNDataset,
@@ -79,7 +79,7 @@ from scripts.torch_datasets import (
     extract_and_cache_static_features,
     make_codebert_collate_fn,
 )
-from scripts.codenet_dataset import (
+from scripts.data_prep.codenet_dataset import (
     DiskBackedCodeNetDataset,
     VALID_BALANCE_STRATEGIES,
     VALID_EVAL_MODES,
@@ -93,7 +93,7 @@ from scripts.codenet_dataset import (
     split_dataset_indices,
     summarize_split,
 )
-from scripts.evaluation_utils import (
+from scripts.evaluation.evaluation_utils import (
     build_confused_pair_report,
     capture_random_state,
     check_low_recall_warnings,
