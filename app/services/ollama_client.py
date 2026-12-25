@@ -11,7 +11,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-from app.config import QWEN_BASE_URL, QWEN_MODEL
+from app.config import QWEN_BASE_URL, QWEN_MODEL, QWEN_NUM_PREDICT, QWEN_TIMEOUT_SECONDS
 
 
 class OllamaError(RuntimeError):
@@ -22,7 +22,8 @@ def generate(
     prompt: str,
     model: str | None = None,
     stream: bool = False,
-    timeout: int = 60,
+    timeout: int = QWEN_TIMEOUT_SECONDS,
+    num_predict: int | None = None,
 ) -> str:
     """Call Ollama /api/generate and return the response text."""
     model = model or QWEN_MODEL
@@ -30,6 +31,11 @@ def generate(
         "model": model,
         "prompt": prompt,
         "stream": stream,
+        "think": False,
+        "options": {
+            "temperature": 0.1,
+            "num_predict": num_predict if num_predict is not None else QWEN_NUM_PREDICT,
+        },
     }).encode("utf-8")
     request = urllib.request.Request(
         f"{QWEN_BASE_URL}/api/generate",

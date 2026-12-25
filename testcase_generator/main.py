@@ -182,7 +182,7 @@ def process_problem(problem_id: str, seed: int, use_ai: bool) -> dict:
         )
 
     try:
-        generated = DeterministicTestcaseGenerator(seed).generate(description)
+        generated = DeterministicTestcaseGenerator(seed).generate(description, ai_analysis=ai_analysis)
         if not generated:
             return fail_manifest(
                 problem_id,
@@ -234,6 +234,12 @@ def process_problem(problem_id: str, seed: int, use_ai: bool) -> dict:
             random_seed=seed,
             reference_submission=chosen["submission_id"],
         )
+        if isinstance(ai_analysis, dict):
+            manifest["ai_used"] = True
+            manifest["ai_constraints_count"] = len(ai_analysis.get("constraints") or [])
+            manifest["ai_edge_cases_count"] = len(ai_analysis.get("edge_cases") or [])
+        else:
+            manifest["ai_used"] = False
         entries = []
         verified = []
         rejected = 0

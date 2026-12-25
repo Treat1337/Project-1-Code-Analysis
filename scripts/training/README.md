@@ -13,14 +13,14 @@ Chứa toàn bộ kịch bản huấn luyện ngoại tuyến cho 3 mô hình ph
 | `train_code_models.py` | Pipeline PyTorch đầy đủ cho **CodeBERT** và **ASTNN** (class weights, static features, early stopping, resume checkpoint) | Dataset/cache -> `model.pt`/`model.safetensors`, `model.json`, `metrics.json` | Export helper `_serialize_ast_trees`, `_deserialize_ast_trees` dùng trong test |
 | `train_codebert.py` | Entry point mỏng gọi `scripts.training.train_code_models.main(default_model="codebert")` | Như `train_code_models.py` | Wrapper CLI |
 | `train_astnn.py` | Entry point mỏng gọi `scripts.training.train_code_models.main(default_model="astnn")` | Như `train_code_models.py` | Wrapper CLI |
-| `training_budget.py` | Lớp `TrainingBudgetManager` phân bổ/cân bằng lại/resume ngân sách thời gian wall-clock cho 3 mô hình | `training_budget.json` | Dùng bởi `train_all_models.py` và `tests/models_ml/test_ai_only_pipeline.py` |
+| `training_budget.py` | Lớp `TrainingBudgetManager` phân bổ/cân bằng lại/resume ngân sách thời gian wall-clock cho 3 mô hình | `training_budget.json` | Dùng bởi `train_all_models.py` và `tests/models_ml/test_config_3_label_pipeline.py` |
 
 ## 3. Dependencies & cấu hình liên quan
 - **Bắt buộc:**
   - Module nội bộ: `app.config`, `app.services.classifier`, `app.services.code_preprocessing`, `app.services.astnn_model`, `app.services.codebert_model`, `app.services.problem_constraints`, `scripts.data_prep.codenet_dataset`, `scripts.data_prep.torch_datasets`, `scripts.evaluation.evaluation_utils`.
   - Gói Python: `numpy`, `scipy`, `joblib`, `scikit-learn`, `torch`, `transformers`, `tree-sitter`, `tree-sitter-cpp`, `pandas`, `pyarrow`.
 - **Tùy chọn:** GPU CUDA (`--device cuda`) cho huấn luyện `CodeBERT` và `ASTNN`.
-- **Chỉ phục vụ kiểm thử:** `tests/models_ml/test_astnn_regression.py` và `tests/models_ml/test_ai_only_pipeline.py`.
+- **Chỉ phục vụ kiểm thử:** `tests/models_ml/test_astnn_regression.py` và `tests/models_ml/test_config_3_label_pipeline.py`.
 
 ## 4. Cách sử dụng
 Chạy từ thư mục gốc `Code_Analysis`:

@@ -19,6 +19,7 @@ from typing import Any
 from app.config import (
     CASE_TIMEOUT_SECONDS,
     COMPILE_TIMEOUT_SECONDS,
+    DOCKER_SECCOMP_PROFILE,
     MAX_OUTPUT_BYTES,
     RUNNER_IMAGE,
     TEMP_DIR,
@@ -115,6 +116,10 @@ def analyze_cpp(
             "--read-only",
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
+        ]
+        if DOCKER_SECCOMP_PROFILE.is_file():
+            command.append(f"--security-opt=seccomp={DOCKER_SECCOMP_PROFILE}")
+        command.extend([
             "--pids-limit=64",
             f"--memory={docker_mem_mb}m",
             f"--memory-swap={docker_mem_mb}m",
@@ -123,7 +128,7 @@ def analyze_cpp(
             "--tmpfs=/tmp:rw,nosuid,nodev,exec,size=64m",
             "--mount", f"type=bind,source={temp_dir},target=/input,readonly",
             RUNNER_IMAGE,
-        ]
+        ])
         wall_timeout = COMPILE_TIMEOUT_SECONDS + (effective_case_timeout + 1) * len(test_cases) + 5
         try:
             result = subprocess.run(

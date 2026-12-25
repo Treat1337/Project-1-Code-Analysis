@@ -118,7 +118,7 @@ Cài đặt môi trường Python để nạp được cả 3 model:
 Các model không chạy thành tiến trình riêng lẻ mà được nạp bởi FastAPI AI Service (`app/main.py` trên cổng `8001` khi chạy `start_all.py`, hoặc cổng `8000` khi chạy `run.py`):
 
 ```powershell
-.venv\Scripts\python.exe -m uvicorn app.main:app --host 0.0.0.0 --port 8001
+.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8001
 ```
 
 ---

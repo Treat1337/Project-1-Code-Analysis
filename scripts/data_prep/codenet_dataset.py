@@ -82,7 +82,8 @@ def resolve_label_config_name(
             return key
     raise ValueError(
         f"Unknown label_config '{label_config}'. Expected one of: "
-        "ai_only, ai_only_5class, config_a (binary), config_b (three_class), legacy."
+        "config_3_label (alias: ai_only), config_5_label_non_tool (alias: ai_only_5class), "
+        "config_a (binary), config_b (three_class), legacy."
     )
 
 
@@ -770,7 +771,7 @@ def filter_indices_by_label_config(
     spec = cfg["configs"][resolved]
     mapping: dict[str, str] = spec["mapping"]
     never_include = set(cfg.get("tier_ownership", {}).get("ai_candidates", {}).get("never_include", []))
-    is_ai_only = resolved.startswith("ai_only")
+    is_non_tool = resolved in {"config_3_label", "config_5_label_non_tool"} or resolved.startswith("ai_only")
 
     kept_indices: list[int] = []
     dropped_by_label: Counter[str] = Counter()
@@ -778,16 +779,16 @@ def filter_indices_by_label_config(
     for idx, ex in enumerate(examples):
         raw_lbl = str(ex.get("label", "")).strip()
         target = mapping.get(raw_lbl)
-        if target is None or (is_ai_only and target in never_include):
+        if target is None or (is_non_tool and target in never_include):
             dropped_by_label[raw_lbl or "<empty>"] += 1
             continue
         kept_indices.append(idx)
         kept_dist[target] += 1
 
-    if is_ai_only:
+    if is_non_tool:
         overlap = set(kept_dist.keys()) & never_include
         if overlap:
-            raise ValueError(f"AI-only config '{resolved}' must not contain excluded labels: {sorted(overlap)}")
+            raise ValueError(f"Non-tool config '{resolved}' must not contain excluded labels: {sorted(overlap)}")
 
     classes = sorted(kept_dist.keys())
     stats = {

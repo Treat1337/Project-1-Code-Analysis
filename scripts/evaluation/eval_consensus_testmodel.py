@@ -1013,7 +1013,9 @@ def main() -> None:
         default=REPO_ROOT / "Dataset" / "TestModel" / "external_codeforces_test.csv",
     )
     parser.add_argument(
+        "--config-3-label-dir",
         "--ai-only-dir",
+        dest="config_3_label_dir",
         type=Path,
         default=REPO_ROOT / "artifacts" / "ai_only_24h",
     )
@@ -1036,7 +1038,7 @@ def main() -> None:
     args = parser.parse_args()
 
     print(f"CSV: {args.csv}")
-    print(f"ai_only_24h: {args.ai_only_dir}")
+    print(f"config_3_label (dir): {args.config_3_label_dir}")
     print(f"code-models: {args.code_models_dir}")
     print(f"output_dir: {args.output_dir}")
     print(f"CUDA available: {torch.cuda.is_available()} | Selected device: {args.device}")
@@ -1061,15 +1063,15 @@ def main() -> None:
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Evaluate ai_only_24h (3 labels)
+    # 1. Evaluate config_3_label (3 labels; physical checkpoint dir: artifacts/ai_only_24h)
     s3, _ = run_config_evaluation(
-        config_name="ai_only_24h",
-        config_dir=args.ai_only_dir,
+        config_name="config_3_label",
+        config_dir=args.config_3_label_dir,
         rows=rows,
-        output_csv=args.output_dir / "ai_only_24h_per_sample.csv",
+        output_csv=args.output_dir / "config_3_label_per_sample.csv",
         device=args.device,
     )
-    (args.output_dir / "summary_ai_only_24h.json").write_text(
+    (args.output_dir / "summary_config_3_label.json").write_text(
         json.dumps(s3, indent=2, ensure_ascii=False), encoding="utf-8"
     )
 
@@ -1089,9 +1091,9 @@ def main() -> None:
     comparison = {
         "dataset_info": dataset_info,
         "shared_labels": list(SHARED_3_LABELS),
-        "ai_only_24h": s3["views"]["SHARED_3_LABELS"],
+        "config_3_label": s3["views"]["SHARED_3_LABELS"],
         "code_models_5label": s5["views"]["SHARED_3_LABELS"],
-        "delta_ai_only_minus_code_models": {
+        "delta_config_3_label_minus_code_models": {
             "agreement_rate_raw": round(
                 s3["views"]["SHARED_3_LABELS"]["agreement_rate_raw"]
                 - s5["views"]["SHARED_3_LABELS"]["agreement_rate_raw"],
@@ -1120,9 +1122,9 @@ def main() -> None:
     print("\n=== ALL ARITHMETIC CROSS-CHECKS PASSED ===")
     print(f"Outputs written to: {args.output_dir}")
     for fname in (
-        "ai_only_24h_per_sample.csv",
+        "config_3_label_per_sample.csv",
         "code_models_5label_per_sample.csv",
-        "summary_ai_only_24h.json",
+        "summary_config_3_label.json",
         "summary_code_models_5label.json",
         "comparison_shared_3labels.json",
         "report_consensus_comparison.md",

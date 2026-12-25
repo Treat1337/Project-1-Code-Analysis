@@ -42,11 +42,11 @@ app/
 │   └── schemas.py              # Pydantic request/response schemas
 ├── services/                   # Tầng nghiệp vụ, thực thi C++, nạp dataset & suy luận AI
 │   ├── astnn_model.py          # Kiến trúc ASTNN + Tree-LSTM và logic suy luận từ checkpoint
-│   ├── astnn_service.py        # Re-export lớp/hàm ASTNN theo kiến trúc mới
+│   ├── security.py             # Bảo vệ route nội bộ (loopback / X-Internal-Api-Key / session)
 │   ├── codebert_model.py       # Lớp suy luận CodeBERT từ checkpoint HuggingFace/PyTorch
-│   ├── codebert_service.py     # Re-export CodeBERT
+│   ├── classifier.py           # CodeClassifier (HashingVectorizer+SGD / TF-IDF+LogReg)
 │   ├── classifier.py           # CodeClassifier (TF-IDF + static features / neural wrapper)
-│   ├── classifier_service.py   # Re-export CodeClassifier
+│   ├── codebert_model.py       # Mô hình CodeBERT + 16 static features
 │   ├── neural_classifier.py    # Wrapper TrainedCodeClassifier điều phối ASTNN / CodeBERT
 │   ├── code_preprocessing.py   # Làm sạch mã C++ và trích xuất 16 static features
 │   ├── cpp_runner.py           # Thực thi C++ trong Docker sandbox hoặc fallback g++ cục bộ
@@ -125,13 +125,16 @@ app/
 
 | Biến môi trường | Mặc định | Ý nghĩa |
 |---|---|---|
-| `HOST` / `PORT` | `0.0.0.0` / `8000` | Địa chỉ lắng nghe khi chạy qua `run.py` hoặc `server.py`. |
+| `HOST` / `PORT` | `127.0.0.1` / `8000` | Địa chỉ lắng nghe mặc định (chỉ loopback) khi chạy qua `run.py` hoặc `server.py`. |
 | `APP_DB_PATH` | `backend/data/code_analysis.db` | Đường dẫn file SQLite dùng chung với Go Backend. |
 | `CODEBERT_MODEL_DIR` | `models/codebert` | Thư mục chứa checkpoint CodeBERT (fallback `artifacts/code-models/codebert`). |
 | `ASTNN_MODEL_DIR` | `models/astnn` | Thư mục chứa checkpoint ASTNN (fallback `artifacts/code-models/astnn`). |
 | `CLASSIFIER_MODEL_PATH` | `models/classifier/model.joblib` | Đường dẫn model CodeClassifier. |
 | `QWEN_ENABLED` | `1` | Bật/tắt tích hợp Ollama cục bộ. |
 | `QWEN_BASE_URL` / `QWEN_MODEL` | `http://127.0.0.1:11434` / `qwen3.5:4b` | URL và tên model Ollama. |
+| `QWEN_NUM_PREDICT` / `QWEN_TIMEOUT_SECONDS` | `1024` / `75` | Giới hạn token sinh và timeout mặc định cho Owen/Ollama (giảm độ trễ GPU 6 GB). |
+| `INTERNAL_API_KEY` | rỗng | Khóa tùy chọn cho header `X-Internal-Api-Key` (dùng với `require_internal_or_loopback`). |
+| `DOCKER_SECCOMP_PROFILE` | `runner/seccomp_sandbox.json` | Đường dẫn custom seccomp profile gắn vào Docker Sandbox. |
 | `AI_API_KEY` / `AI_BASE_URL` / `AI_MODEL` | rỗng / OpenAI URL / `gpt-4o-mini` | Cấu hình LLM ngoài tương thích OpenAI (không lưu key thật vào tài liệu). |
 | `APP_ENV` | `development` | Môi trường chạy (`development` hoặc `production`). |
 | `ALLOW_LOCAL_EXECUTION_FALLBACK` | `true` (dev) / `false` (prod) | Cho phép fallback sang `g++` cục bộ nếu không có Docker. |
@@ -164,11 +167,11 @@ ollama pull qwen3.5:4b
   ```
 - **Chạy thủ công dịch vụ Web UI + Compiler (cổng `8000`):**
   ```powershell
-  .venv\Scripts\python.exe -m uvicorn server:app --host 0.0.0.0 --port 8000 --reload
+  .venv\Scripts\python.exe -m uvicorn server:app --host 127.0.0.1 --port 8000 --reload
   ```
 - **Chạy thủ công dịch vụ AI Model (cổng `8001`):**
   ```powershell
-  .venv\Scripts\python.exe -m uvicorn app.main:app --host 0.0.0.0 --port 8001
+  .venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8001
   ```
 - **Chạy đơn lẻ không qua Go Backend** (tự động kiểm tra `g++` và Ollama):
   ```powershell

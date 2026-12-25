@@ -232,8 +232,13 @@ def validate_checkpoint_compatibility(
     if ckpt_classes is not None and list(ckpt_classes) != list(expected_classes):
         return False, f"Label mismatch: checkpoint has {list(ckpt_classes)}, expected {list(expected_classes)}"
     ckpt_cfg = ckpt.get("label_config")
-    if ckpt_cfg is not None and str(ckpt_cfg) != str(expected_label_config):
-        return False, f"label_config mismatch: checkpoint has '{ckpt_cfg}', expected '{expected_label_config}'"
+    if ckpt_cfg is not None:
+        from scripts.data_prep.codenet_dataset import resolve_label_config_name
+
+        norm_ckpt = resolve_label_config_name(str(ckpt_cfg)) or str(ckpt_cfg)
+        norm_exp = resolve_label_config_name(str(expected_label_config)) or str(expected_label_config)
+        if norm_ckpt != norm_exp:
+            return False, f"label_config mismatch: checkpoint has '{ckpt_cfg}', expected '{expected_label_config}'"
     ckpt_ver = ckpt.get("model_version")
     if expected_model_version and ckpt_ver is not None and str(ckpt_ver) != str(expected_model_version):
         return False, f"model_version mismatch: checkpoint has '{ckpt_ver}', expected '{expected_model_version}'"

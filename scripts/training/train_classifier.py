@@ -547,7 +547,7 @@ def main() -> None:
     print(f"[CLASSIFIER] Classification Report:\n{cls_report_text}", flush=True)
 
     report: dict[str, Any] = {
-        "model": "tfidf_static_logistic_regression",
+        "model": "hashing_static_sgd_classifier" if use_chunked else "tfidf_static_logistic_regression",
         "dataset": str(args.dataset),
         "label_config": resolved_config or "legacy",
         "label_filter_stats": label_filter_stats,

@@ -22,7 +22,7 @@ Nền tảng luyện tập lập trình Dark Theme dành riêng cho **C++**, tí
 ## Kiến trúc hệ thống
 
 ```
-┌─────────────────────────────────────────────┐
+┌───────────────────────────────────────────────┐
 │              Trình duyệt (Vanilla JS)         │
 │         http://127.0.0.1:8000/index.html      │
 └───────┬───────────────┬───────────────┬───────┘
@@ -65,45 +65,140 @@ Nền tảng luyện tập lập trình Dark Theme dành riêng cho **C++**, tí
 
 ## Cài đặt
 
-### 1. Clone / mở thư mục dự án
+Dự án có sẵn bộ cài tự động **`install.bat`** + **`install.py`**, tự kiểm tra môi trường, cài các thành phần còn thiếu và in bảng tổng kết sau khi chạy xong.
+
+> **Điều kiện tối thiểu:** đã cài **Python 3.10+** (khuyến nghị 3.12) và có trong `PATH` (khi cài nhớ tick **"Add python.exe to PATH"**). Những thành phần còn lại bộ cài sẽ kiểm tra và hướng dẫn xử lý.
+
+> [!IMPORTANT]
+> **Cần chuẩn bị dataset trước khi khởi chạy.** Bộ cài **không** tự tải dataset. Hãy tải [Project CodeNet](https://github.com/IBM/Project_CodeNet) rồi giải nén vào `Dataset/Project_CodeNet/` (xem [Dataset/README.md](Dataset/README.md)). Nếu thiếu, trang web vẫn mở được nhưng **danh sách bài toán sẽ trống**: một bài chỉ hiện ra khi có cả đề bài (`Dataset/Project_CodeNet/problem_descriptions/pXXXXX.html`) và bộ test (`Dataset/TestCase/pXXXXX/` hoặc `Dataset/Project_CodeNet/derived/input_output/data/pXXXXX/`). Nếu giải nén dataset khi server đang chạy, hãy khởi động lại để danh sách được nạp lại.
+>
+> **Bộ test mặc định chỉ có 1 test mỗi bài.** CodeNet chỉ kèm một cặp `input.txt` / `output.txt` cho mỗi bài, nên chấm bài sẽ kém tin cậy. Để có bộ test đầy đủ hơn (tối đa 10 test/bài, đã xác minh bằng lời giải Accepted chạy trong Docker), hãy chạy công cụ **`testcase_generator`** theo hướng dẫn trong [testcase_generator/README.md](testcase_generator/README.md). Kết quả được ghi vào `Dataset/TestCase/` và được ưu tiên dùng thay cho test mặc định.
+
+
+
+### Cách 1 — Cài tự động (khuyến nghị, Windows)
+
+Nhấp đúp **`install.bat`** ở thư mục gốc dự án, hoặc chạy trong terminal:
+
+```bat
+cd "Code_Analysis"
+install.bat
+```
+
+`install.bat` sẽ tìm `python` (hoặc `py -3`), sau đó gọi `install.py` và truyền nguyên các tham số. Trên Linux/macOS (hoặc nếu muốn gọi trực tiếp) thì chạy:
+
+```bash
+python install.py
+```
+
+#### Các bước bộ cài thực hiện
+
+| Bước | Thành phần | Hành vi |
+|------|-----------|---------|
+| 1/9 | Hệ điều hành | Kiểm tra Windows 10/11 64-bit (OS khác chỉ báo thông tin) |
+| 2/9 | Python | Bắt buộc ≥ 3.10; nếu không đạt thì dừng cài |
+| 3/9 | Git | Tùy chọn, chỉ cần khi `git clone`/`git pull` |
+| 4/9 | Go | Bắt buộc ≥ 1.23 cho Go Backend; nếu thiếu thì in hướng dẫn cài (`winget install GoLang.Go` hoặc https://go.dev/dl/) |
+| 5/9 | g++ | Tùy chọn, dùng làm fallback chạy C++ khi không có Docker |
+| 6/9 | Docker Desktop / Engine | Nếu chưa có, **hỏi Y/N** rồi mới cài (qua winget, không được thì dùng bộ cài chính thức). Nếu đã cài nhưng Engine chưa chạy thì đề nghị mở Docker Desktop và chờ tối đa 120s |
+| 7/9 | Ollama | Nếu chưa có, **hỏi Y/N** rồi mới cài. Nếu service chưa chạy thì tự chạy `ollama serve` (`QWEN_BASE_URL`, mặc định `http://127.0.0.1:11434`) |
+| 8/9 | AI Models | Kiểm tra checkpoint cục bộ `models/astnn/`, `models/codebert/`, `models/classifier/` và model Ollama `QWEN_MODEL` (mặc định `qwen3.5:4b`). Nếu thiếu model Ollama thì **hỏi Y/N** trước khi `ollama pull` |
+| 9/9 | Dependencies & cấu hình | Tạo `.env` và `backend/.env` từ `.env.example` (nếu chưa có), tạo `.venv`, cài `requirements.txt`, hỏi có cài `requirements-ml.txt` (torch, transformers, tree-sitter) không, chạy `go mod download` trong `backend/`, tạo thư mục `backend/data/` |
+| — | Docker Build | Nếu Engine đã sẵn sàng và chưa có image thì build `code-analysis-runner:latest` (`RUNNER_IMAGE`) từ `runner/Dockerfile` |
+
+Cuối cùng bộ cài in **bảng tổng kết** (Thành công / Thất bại / Bỏ qua / Thiếu / Cảnh báo), kèm nguyên nhân, hướng xử lý và chức năng bị ảnh hưởng của từng thành phần.
+
+#### Tham số dòng lệnh
+
+| Tham số | Tác dụng |
+|---------|----------|
+| `--check-only` | Chỉ kiểm tra, không cài, không tải, không build gì |
+| `--yes` | Tự động trả lời **Y** cho mọi câu hỏi cài đặt / tải model (CI, kiểm thử) |
+| `--no` | Tự động trả lời **N** cho mọi câu hỏi (không dùng chung với `--yes`) |
+| `--skip-docker` | Bỏ qua bước chờ Docker Engine và build runner image |
+| `--skip-ollama` | Bỏ qua bước khởi động Ollama và tải model |
+
+Ví dụ:
+
+```bat
+install.bat --check-only
+install.bat --yes --skip-ollama
+python install.py --no --skip-docker
+```
+
+#### Mã thoát
+
+| Mã | Ý nghĩa |
+|----|---------|
+| `0` | Hoàn tất, không có thành phần nào **Thất bại** |
+| `1` | Có ít nhất một thành phần **Thất bại** (xem bảng tổng kết) |
+| `130` | Người dùng hủy bằng **Ctrl+C** |
+
+> [!NOTE]
+> **An toàn dữ liệu:** bộ cài **không** cài đè hay cài lại Docker Desktop/Ollama đã có, **không** ghi đè `.env` có sẵn, và **không** xóa container, image, volume, database SQLite, dataset hay model. Bộ cài chạy được với đường dẫn có dấu tiếng Việt hoặc khoảng trắng.
+
+> [!TIP]
+> - Thiếu **Docker** thì không chạy được C++ trong sandbox (ở môi trường development vẫn còn fallback `g++` nếu máy có).
+> - Thiếu **Ollama** hoặc model `qwen3.5:4b` thì AI Feedback / phân tích Owen không có LLM cục bộ; ASTNN, CodeBERT, CodeClassifier vẫn chạy độc lập.
+> - Dự án **không** dùng `docker-compose` và **không** cần Node.js/npm (frontend là HTML/CSS/Vanilla JS).
+
+Cài xong thì khởi động hệ thống bằng `python start_all.py` (xem mục [Khởi động](#khởi-động)).
+
+### Cách 2 — Cài thủ công
+
+**1. Mở thư mục dự án**
 
 ```bash
 cd "Code_Analysis"
 ```
 
-### 2. Cài Python dependencies
+**2. Tạo virtual environment và cài Python dependencies**
 
 ```bash
 python -m venv .venv
 # Windows
 .venv\Scripts\pip install -r requirements.txt
+.venv\Scripts\pip install -r requirements-ml.txt   # ASTNN / CodeBERT (tùy chọn)
 # Linux / macOS
 .venv/bin/pip install -r requirements.txt
+.venv/bin/pip install -r requirements-ml.txt
 ```
 
-### 3. Cài Go (nếu chưa có)
+**3. Cài Go 1.23+** từ https://go.dev/dl/ rồi kiểm tra bằng `go version`.
 
-Tải từ https://go.dev/dl/ và cài đặt.  
-Kiểm tra: `go version`
-
-### 4. Cài Go dependencies cho Backend
+**4. Tải Go dependencies cho Backend**
 
 ```bash
 cd backend
-go mod tidy
+go mod download
 cd ..
 ```
 
-### 5. Tạo file cấu hình Backend
+**5. Tạo file cấu hình**
 
 ```bash
 # Windows
+copy .env.example .env
 copy backend\.env.example backend\.env
 # Linux / macOS
+cp .env.example .env
 cp backend/.env.example backend/.env
 ```
 
-Chỉnh sửa `backend/.env` nếu cần (xem mục [Cấu hình môi trường](#cấu-hình-môi-trường)).
+Chỉnh `backend/.env` nếu cần (xem mục [Cấu hình môi trường](#cấu-hình-môi-trường)).
+
+**6. (Tùy chọn) Docker sandbox runner**
+
+```bash
+docker build -t code-analysis-runner:latest runner
+```
+
+**7. (Tùy chọn) Ollama + model LLM**
+
+```bash
+ollama serve
+ollama pull qwen3.5:4b
+```
 
 ---
 
@@ -148,12 +243,12 @@ Script sẽ tự động:
 
 **Terminal 1 — FastAPI server.py (port 8000)**
 ```bash
-.venv\Scripts\python -m uvicorn server:app --host 0.0.0.0 --port 8000 --reload
+.venv\Scripts\python -m uvicorn server:app --host 127.0.0.1 --port 8000 --reload
 ```
 
 **Terminal 2 — FastAPI AI Service (port 8001)**
 ```bash
-.venv\Scripts\python -m uvicorn app.main:app --host 0.0.0.0 --port 8001
+.venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port 8001
 ```
 
 **Terminal 3 — Go Backend (port 8080)**
@@ -348,7 +443,7 @@ CREATE TABLE submissions (
 | **HTTPS** | Development dùng HTTP; đặt `COOKIE_SECURE=true` và cấu hình reverse proxy (nginx/caddy) cho production |
 | **Rate limiter** | In-memory, reset khi khởi động lại; không hỗ trợ distributed rate limiting |
 | **Email** | Đăng ký không xác minh email |
-| **Session** | Đổi mật khẩu không tự động thu hồi các session khác |
+| **Session** | Đổi mật khẩu tự động thu hồi các session khác |
 | **AI predictions** | Kết quả ASTNN/CodeBERT/CodeClassifier được đánh dấu *experimental* — không dùng để xác định Accepted/Rejected chính thức |
 | **CORS server.py** | `server.py` chỉ là wrapper re-export `app.main:app`, dùng `allow_origin_regex=^https?://(localhost\|127\.0\.0\.1)(:\d+)?$` với `allow_credentials=True` |
 | **E2E browser test** | Chưa có kiểm thử tự động end-to-end trong trình duyệt; toàn bộ tính năng đã kiểm thử qua unit test + integration test của Go Backend |
@@ -389,4 +484,4 @@ Code_Analysis/
 
 ---
 
-*Phiên bản tài liệu: 2.0 — Cập nhật sau tích hợp Go Backend + SQLite + Account System*
+

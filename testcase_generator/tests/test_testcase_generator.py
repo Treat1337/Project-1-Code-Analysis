@@ -179,6 +179,87 @@ class TestcaseGeneratorTests(unittest.TestCase):
             self.assertFalse((problem_dir / "test_002.in").exists())
             self.assertFalse((problem_dir / "test_002.out").exists())
 
+    def test_use_ai_passes_constraints_and_edge_cases_into_generator(self) -> None:
+        description = {
+            "constraints": "",
+            "sample_testcases": [{"stdin": "10 20 30", "stdout": "60"}],
+        }
+        ai_analysis = {
+            "problem_type": "array_sum",
+            "constraints": ["-50 <= x <= 50"],
+            "edge_cases": ["all equal to 7", "all zeros"],
+            "insufficient_specification": False,
+        }
+        cases = DeterministicTestcaseGenerator(42).generate(description, ai_analysis=ai_analysis)
+        stdins = [c["stdin"] for c in cases]
+        self.assertEqual(len(cases), 10)
+        self.assertIn("7 7 7", stdins)
+        self.assertIn("0 0 0", stdins)
+        self.assertIn("-50 -50 -50", stdins)
+        self.assertIn("50 50 50", stdins)
+
+    def test_process_problem_use_ai_forwards_analysis_and_records_metadata(self) -> None:
+        description = {
+            "text": "Sum three integers",
+            "constraints": "",
+            "sample_testcases": [{"stdin": "10 20 30", "stdout": "60"}],
+        }
+        ai_result = {
+            "constraints": ["0 <= x <= 20"],
+            "edge_cases": ["all equal to 9"],
+            "insufficient_specification": False,
+        }
+        captured_ai: list[dict | None] = []
+        orig_gen = DeterministicTestcaseGenerator.generate
+
+        def spy_generate(self_gen, desc, ai_analysis=None):
+            captured_ai.append(ai_analysis)
+            return orig_gen(self_gen, desc, ai_analysis=ai_analysis)
+
+        with (
+            patch("testcase_generator.main.parse_description", return_value=description),
+            patch("testcase_generator.main.accepted_references", return_value=[{"submission_id": "s1", "code": "int main(){}"}]),
+            patch("testcase_generator.main.analyze_specification", return_value=ai_result),
+            patch("testcase_generator.main.compile_reference", return_value=(True, "tmp", "")),
+            patch("testcase_generator.main.run_compiled_reference", return_value={"return_code": 0, "stdout": "60", "stderr": "", "duration_ms": 1}),
+            patch.object(DeterministicTestcaseGenerator, "generate", spy_generate),
+            patch("testcase_generator.main.write_problem_files"),
+            patch("testcase_generator.main.shutil.rmtree"),
+        ):
+            manifest = process_problem("p99999", seed=42, use_ai=True)
+
+        self.assertEqual(captured_ai, [ai_result])
+        self.assertTrue(manifest["ai_used"])
+        self.assertEqual(manifest["ai_constraints_count"], 1)
+        self.assertEqual(manifest["ai_edge_cases_count"], 1)
+
+    def test_process_problem_use_ai_handles_insufficient_and_ollama_error(self) -> None:
+        description = {
+            "text": "Ambiguous problem",
+            "constraints": "0 <= x <= 10",
+            "sample_testcases": [{"stdin": "1", "stdout": "1"}],
+        }
+        with (
+            patch("testcase_generator.main.parse_description", return_value=description),
+            patch("testcase_generator.main.accepted_references", return_value=[{"submission_id": "s1", "code": "int main(){}"}]),
+            patch("testcase_generator.main.analyze_specification", return_value={"insufficient_specification": True, "reason": "Missing bounds"}),
+        ):
+            insufficient = process_problem("p99999", seed=42, use_ai=True)
+        self.assertEqual(insufficient["status"], "INSUFFICIENT_SPECIFICATION")
+        self.assertIn("Missing bounds", insufficient["reason"])
+
+        with (
+            patch("testcase_generator.main.parse_description", return_value=description),
+            patch("testcase_generator.main.accepted_references", return_value=[{"submission_id": "s1", "code": "int main(){}"}]),
+            patch("testcase_generator.main.analyze_specification", side_effect=RuntimeError("Ollama down")),
+            patch("testcase_generator.main.compile_reference", return_value=(True, "tmp", "")),
+            patch("testcase_generator.main.run_compiled_reference", return_value={"return_code": 0, "stdout": "1", "stderr": "", "duration_ms": 1}),
+            patch("testcase_generator.main.write_problem_files"),
+            patch("testcase_generator.main.shutil.rmtree"),
+        ):
+            fallback = process_problem("p99999", seed=42, use_ai=True)
+        self.assertFalse(fallback["ai_used"])
+
 
 if __name__ == "__main__":
     unittest.main()

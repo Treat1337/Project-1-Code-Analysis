@@ -21,10 +21,10 @@ Dataset/
 ├── knowledge.json                 # Kho tài liệu kiến thức lỗi phục vụ truy xuất (TF-IDF / Label-based RAG)
 ├── TestCase/                      # 428 thư mục bộ kiểm thử (input/output) dùng cho chạy thử & chấm bài
 ├── Project_CodeNet/
-│   ├── data/                      # Mã nguồn bài nộp theo từng mã đề (p00000, p00001, ...)
-│   ├── metadata/                  # 4.054 tệp CSV (p*.csv): problem_id, user_id, ngôn ngữ, verdict, cpu_time, memory, code_size...
+│   ├── data/                      # 3.997 thư mục mã nguồn bài nộp khớp 1–1 với metadata (p00000, p00001, ...)
+│   ├── metadata/                  # 3.997 tệp CSV (p*.csv): problem_id, user_id, ngôn ngữ, verdict, cpu_time, memory, code_size...
 │   ├── problem_descriptions/      # 3.999 tệp mô tả đề bài định dạng HTML (đề bài, ràng buộc, input/output mẫu)
-│   └── derived/                   # Dữ liệu bổ trợ sẵn có (benchmarks, duplicates, input_output)
+│   └── derived/                   # Dữ liệu bổ trợ sẵn có (benchmarks, duplicates, input_output: 3.867 cặp đầy đủ)
 └── <các tệp CSV sau tiền xử lý>   # Sinh ra cục bộ (không có sẵn trong bản tải gốc), ví dụ:
                                    # codenet_cpp_master.csv, codenet_config_a.csv, codenet_config_b.csv,
                                    # codenet_verdicts.csv, codenet_verdicts_smoke.csv
@@ -34,29 +34,29 @@ Dataset/
 
 ### 3. Quy mô & Phân bố nhãn C++ gốc
 
-Kết quả kiểm kê trên **4.054** tệp metadata C++ ghi nhận tổng cộng **8.008.527** bản ghi bài nộp với phân bố trạng thái (verdict) tự nhiên mất cân bằng rõ rệt:
+Kết quả kiểm kê trực tiếp trên đĩa (**3.997** tệp metadata C++ `p*.csv`, `3.982` bài toán C++ duy nhất, khớp 1–1 với **3.997** thư mục `data/p*` sau khi đã dọn sạch 56 thư mục thiếu metadata CSV và 2 tệp JSONL `0 byte` trong `Dataset/owen_pipeline/`) ghi nhận tổng cộng **7.982.624** bản ghi bài nộp C++ hợp lệ (`invalid_metadata_rows = 0`) với phân bố trạng thái (verdict) tự nhiên mất cân bằng rõ rệt:
 
 | Verdict gốc | Số lượng mẫu | Tỷ lệ |
 | :--- | ---: | ---: |
-| `Accepted` | 4.353.049 | 54,36% |
-| `Wrong Answer` | 2.571.284 | 32,11% |
-| `Compile Error` | 376.053 | 4,70% |
-| `Runtime Error` | 339.670 | 4,24% |
-| `Time Limit Exceeded` | 326.340 | 4,07% |
-| `WA: Presentation Error` | 26.449 | 0,33% |
-| `Memory Limit Exceeded` | 14.637 | 0,18% |
+| `Accepted` | 4.341.215 | 54,38% |
+| `Wrong Answer` | 2.563.852 | 32,12% |
+| `Compile Error` | 373.393 | 4,68% |
+| `Runtime Error` | 338.757 | 4,24% |
+| `Time Limit Exceeded` | 325.342 | 4,08% |
+| `WA: Presentation Error` | 24.442 | 0,31% |
+| `Memory Limit Exceeded` | 14.578 | 0,18% |
 | `Output Limit Exceeded` | 778 | 0,01% |
-| Lỗi chấm / nội bộ khác | 267 | 0,00% |
+| 4 lỗi hạ tầng/truy vấn OJ khác | 267 | <0,01% |
 
 ### 4. Tác dụng trong tiền xử lý, huấn luyện & đánh giá AI
 
 - **Chuẩn hóa dữ liệu & chống rò rỉ (Data Leakage):**
   - Tiền xử lý làm sạch mã nguồn C++ (loại comment, chuẩn hóa dòng trống, `strip_cpp_boilerplate`) và khử trùng lặp hai mức bằng mã băm `raw_hash` và `normalized_hash` (đảm bảo `hash_overlap = 0`).
-  - Trích xuất **16 đặc trưng tĩnh C++** (số vòng lặp, độ sâu lồng vòng lặp, kích thước cấp phát mảng theo `log1p`, đệ quy, tối ưu nhập/xuất nhanh, độ phức tạp vòng...) cùng khối ràng buộc đề bài `<PROBLEM_CONSTRAINTS>` từ `problem_descriptions/*.html`.
-  - Áp dụng chia tập tách biệt bài toán (`unseen_problem` / `problem-disjoint`) bằng `GroupShuffleSplit` theo `problem_id` tỷ lệ **70% Train / 15% Val / 15% Test** (`problem_overlap = 0`), kết hợp `class_weight="balanced"` nhằm đánh giá trung thực khả năng tổng quát hóa trên đề bài mới.
+  - Trích xuất **16 đặc trưng tĩnh C++** (số vòng lặp, độ sâu lồng vòng lặp, kích thước cấp phát mảng theo `log1p`, đệ quy, tối ưu nhập/xuất nhanh, độ phức tạp vòng...) phục vụ cả ba mô hình phân loại.
+  - Áp dụng chia tập tách biệt bài toán (`unseen_problem` / `problem-disjoint`) bằng `GroupShuffleSplit` theo `problem_id` tỷ lệ **70% Train / 15% Val / 15% Test** (`problem_overlap = 0`), kết hợp trọng số cân bằng lớp nhằm đánh giá trung thực khả năng tổng quát hóa trên đề bài mới.
 - **Tạo các tập dữ liệu chuẩn hóa phục vụ thực nghiệm:**
   - `codenet_cpp_master.csv`: **11.981** mẫu sạch trên **3.774** bài toán (lấy mẫu phân tầng 12.000 ứng viên, tối đa 25 bài/đề, `seed=42`, loại 19 mẫu rỗng/trùng/lỗi định dạng).
-  - Các cấu hình suy xuất từ dữ liệu chuẩn: bộ **5 lớp** đang triển khai (`models/`, 10.026 mẫu: 7.253 Train / 959 Val / 1.814 Test), **Config A** nhị phân (`accepted` / `defective`, 11.437 mẫu), **Config B** 3 lớp (`accepted` / `wrong_answer` / `runtime_or_tle`, 11.310 mẫu), và nhánh mở rộng **`ai_only`** 3 lớp lỗi (`wrong_answer`, `runtime_error`, `time_limit_exceeded`).
+  - Các cấu hình suy xuất từ dữ liệu chuẩn: bộ đối chứng **5 lớp** (`config_5_label_legacy`, tập thử nghiệm 10.026 mẫu: 7.253 Train / 959 Val / 1.814 Test và tập cache 7.423.293 mẫu), **Config A** nhị phân (`accepted` / `defective`, 11.437 mẫu), **Config B** 3 lớp (`accepted` / `wrong_answer` / `runtime_or_tle`, 11.310 mẫu), và cấu hình hiện hành **`config_3_label`** 3 lớp lỗi (`wrong_answer`, `runtime_error`, `time_limit_exceeded`).
 
 ### 5. Tác dụng hỗ trợ hệ thống Web
 
@@ -92,10 +92,10 @@ Dataset/
 ├── knowledge.json                 # Diagnostic knowledge base for TF-IDF / Label-based RAG retrieval
 ├── TestCase/                      # 428 test-case directories (input/output) for execution and grading
 ├── Project_CodeNet/
-│   ├── data/                      # Submission source files organized by problem ID (p00000, p00001, ...)
-│   ├── metadata/                  # 4,054 CSV files (p*.csv): IDs, language, verdict, cpu_time, memory, code_size
+│   ├── data/                      # 3,997 submission source directories matched 1-to-1 with metadata (p00000, p00001, ...)
+│   ├── metadata/                  # 3,997 CSV files (p*.csv): IDs, language, verdict, cpu_time, memory, code_size
 │   ├── problem_descriptions/      # 3,999 HTML problem statements (constraints and sample I/O)
-│   └── derived/                   # Precomputed auxiliary artifacts (benchmarks, duplicates, input_output)
+│   └── derived/                   # Precomputed auxiliary artifacts (benchmarks, duplicates, input_output: 3,867 complete pairs)
 └── <generated CSV datasets>       # Locally generated during preprocessing (not included in raw download),
                                    # e.g., codenet_cpp_master.csv, codenet_config_a.csv, codenet_config_b.csv,
                                    # codenet_verdicts.csv, codenet_verdicts_smoke.csv
@@ -103,9 +103,9 @@ Dataset/
 
 ### 3. Role in AI Training & Evaluation
 
-- **Raw C++ Scale & Imbalance:** Auditing the 4,054 metadata CSVs yields **8,008,527 C++ submissions** across 9 verdict categories (`Accepted` 54.36%, `Wrong Answer` 32.11%, `Compile Error` 4.70%, `Runtime Error` 4.24%, `Time Limit Exceeded` 4.07%, `Presentation Error` 0.33%, `Memory Limit Exceeded` 0.18%, `Output Limit Exceeded` 0.01%, and other internal errors <0.01%).
-- **Leakage-Free Preprocessing Pipeline:** Cleans C++ code (comment stripping, boilerplate removal), deduplicates submissions via two-level hashing (`raw_hash` and `normalized_hash`, ensuring `hash_overlap = 0`), extracts **16 static C++ complexity/allocation metrics** plus `<PROBLEM_CONSTRAINTS>` from HTML statements, and enforces **70/15/15 problem-disjoint (`unseen_problem`)** splits grouped by `problem_id` (`problem_overlap = 0`) with `class_weight="balanced"`.
-- **Standardized Datasets:** Produces `codenet_cpp_master.csv` (**11,981** clean samples across **3,774** problems; stratified cap of 25 per problem, `seed=42`) and task-specific datasets: the deployed **5-class** set (`models/`, 10,026 samples; Test = 1,814), **Config A** (binary, 11,437 samples), **Config B** (3-class, 11,310 samples), and the **3-class error-only (`ai_only`)** configuration (`wrong_answer`, `runtime_error`, `time_limit_exceeded`).
+- **Raw C++ Scale & Imbalance:** Auditing the **3,997** metadata CSVs currently on disk yields **7,982,624 valid C++ submissions** across **3,982 unique problems** (`invalid_metadata_rows = 0`), matched 1-to-1 with **3,997** `data/p*` dirs after removing 56 orphan dirs without metadata CSVs and 2 empty 0-byte JSONL files under `Dataset/owen_pipeline/`.
+- **Leakage-Free Preprocessing Pipeline:** Cleans C++ code (comment stripping, boilerplate removal), deduplicates submissions via two-level hashing (`raw_hash` and `normalized_hash`, ensuring `hash_overlap = 0`), extracts **16 static C++ complexity/allocation metrics**, and enforces **70/15/15 problem-disjoint (`unseen_problem`)** splits grouped by `problem_id` (`problem_overlap = 0`) with class-imbalance weighting.
+- **Standardized Datasets:** Produces `codenet_cpp_master.csv` (**11,981** clean samples across **3,774** problems; stratified cap of 25 per problem, `seed=42`) and task-specific datasets: the **5-class** baseline (`config_5_label_legacy`, 10,026 samples; Test = 1,814 and 7,423,293-row disk cache), **Config A** (binary, 11,437 samples), **Config B** (3-class, 11,310 samples), and the active **3-class error-only (`config_3_label`)** configuration (`wrong_answer`, `runtime_error`, `time_limit_exceeded`).
 
 ### 4. Role in Web Platform Support
 

@@ -23,8 +23,8 @@ Chạy từ thư mục gốc `Code_Analysis`:
 
 ```powershell
 # Khởi động FastAPI chính (hoặc wrapper server:app)
-.venv\Scripts\python.exe -m uvicorn app.main:app --host 0.0.0.0 --port 8001
-.venv\Scripts\python.exe -m uvicorn server:app --host 0.0.0.0 --port 8000 --reload
+.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8001
+.venv\Scripts\python.exe -m uvicorn server:app --host 127.0.0.1 --port 8000 --reload
 ```
 
 ## 5. Lưu ý & giới hạn thực tế

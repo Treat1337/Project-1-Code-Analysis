@@ -18,7 +18,7 @@ Chứa module xử lý, lọc, deduplicate, ánh xạ cấu hình nhãn, chia t�
   - File cấu hình: `configs/label_configs.json`.
   - Gói Python: `numpy`, `pandas`, `scikit-learn`, `torch` (cho `torch_datasets.py`).
 - **Tùy chọn:** `pyarrow` (cho dataset cache lớn), `Dataset/Project_CodeNet/` khi chạy xuất dữ liệu thật.
-- **Chỉ phục vụ kiểm thử:** được kiểm thử qua `tests/models_ml/test_dataset_restructure.py`, `tests/models_ml/test_ai_only_pipeline.py`, `tests/models_ml/test_static_integration.py` và `tests/architecture_api/test_services.py`.
+- **Chỉ phục vụ kiểm thử:** được kiểm thử qua `tests/models_ml/test_dataset_restructure.py`, `tests/models_ml/test_config_3_label_pipeline.py`, `tests/models_ml/test_static_integration.py` và `tests/architecture_api/test_services.py`.
 
 ## 4. Cách sử dụng
 Chạy từ thư mục gốc `Code_Analysis`:

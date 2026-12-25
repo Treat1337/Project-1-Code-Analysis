@@ -93,7 +93,8 @@ class OwenStabilityTests(unittest.TestCase):
         payload = json.loads(request.data)
         self.assertEqual(payload["format"], "json")
         self.assertLessEqual(payload["options"]["temperature"], 0.2)
-        self.assertGreaterEqual(payload["options"]["num_predict"], 4096)
+        self.assertGreaterEqual(payload["options"]["num_predict"], 1024)
+        self.assertLessEqual(payload["options"]["num_predict"], 4096)
 
     def test_malformed_json_fallback_returns_error_without_labels(self) -> None:
         with (

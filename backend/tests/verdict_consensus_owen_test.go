@@ -75,6 +75,12 @@ func TestVerdictFirstConsensusAndOwenOverrideMatrix(t *testing.T) {
 			}
 			var res services.SubmitResponse
 			_ = json.Unmarshal(body, &res)
+			if tc.wantExec == "MEMORY_LIMIT_EXCEEDED" {
+				if res.Submission.ExecutionVerdict != tc.wantExec || res.Submission.ConsensusStatus != "ABSTAIN" || res.Submission.FinalLabel != "MEMORY_LIMIT_EXCEEDED" || res.Submission.FinalLabelSource != "COMPILER/JUDGE" {
+					t.Fatalf("unexpected MLE Verdict-First result: exec=%q status=%q final=%q src=%q", res.Submission.ExecutionVerdict, res.Submission.ConsensusStatus, res.Submission.FinalLabel, res.Submission.FinalLabelSource)
+				}
+				return
+			}
 			if res.Submission.ExecutionVerdict != tc.wantExec || res.Submission.ConsensusStatus != "AGREED" || res.Submission.FinalLabel != tc.wantFinal || res.Submission.FinalLabelSource != "CONSENSUS" {
 				t.Fatalf("unexpected result: exec=%q status=%q final=%q src=%q", res.Submission.ExecutionVerdict, res.Submission.ConsensusStatus, res.Submission.FinalLabel, res.Submission.FinalLabelSource)
 			}

@@ -25,6 +25,8 @@ from app.config import (
     QWEN_BASE_URL,
     QWEN_ENABLED,
     QWEN_MODEL,
+    QWEN_NUM_PREDICT,
+    QWEN_TIMEOUT_SECONDS,
     TAXONOMY_VERSION,
 )
 from app.services.db_store import db_session, ensure_schema
@@ -444,8 +446,8 @@ def call_owen_llm(
     prompt: str,
     *,
     model: str | None = None,
-    timeout: int = 90,
-    max_retries: int = 2,
+    timeout: int = QWEN_TIMEOUT_SECONDS,
+    max_retries: int = 1,
 ) -> tuple[str, str]:
     """Call Owen (local Ollama or OpenAI-compatible API) with bounded retry and concurrency limit."""
     last_err: Exception | None = None
@@ -461,7 +463,7 @@ def call_owen_llm(
                     "stream": False,
                     "think": False,
                     "format": "json",
-                    "options": {"temperature": 0.1, "num_predict": 4096},
+                    "options": {"temperature": 0.1, "num_predict": QWEN_NUM_PREDICT},
                 }).encode("utf-8")
                 req = urllib.request.Request(
                     f"{QWEN_BASE_URL}/api/generate",

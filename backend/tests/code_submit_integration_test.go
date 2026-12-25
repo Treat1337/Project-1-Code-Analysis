@@ -823,8 +823,11 @@ func TestOwenCompileLabelDoesNotCreateDuplicateAnnotationCard(t *testing.T) {
 	if err := json.Unmarshal(body, &analysis); err != nil {
 		t.Fatalf("decode analysis: %v", err)
 	}
-	if analysis["current_label"] != "compile_error" || analysis["label_source"] != "owen" {
-		t.Fatalf("Owen compile label not persisted: %+v", analysis)
+	if analysis["current_label"] != "compile_error" || analysis["final_label_source"] != "COMPILER/JUDGE" {
+		t.Fatalf("expected compile_error owned by COMPILER/JUDGE, got: %+v", analysis)
+	}
+	if analysis["owen_analysis_status"] != "SKIPPED" {
+		t.Fatalf("expected Owen analysis skipped for compile_error under Verdict-First v2, got: %+v", analysis)
 	}
 	annotations, ok := analysis["error_annotations"].([]any)
 	if ok && len(annotations) != 0 {

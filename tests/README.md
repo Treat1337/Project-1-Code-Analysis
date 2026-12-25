@@ -14,9 +14,9 @@ Thư mục `tests/` được tổ chức thành 4 thư mục con theo nhiệm v�
 Từ thư mục gốc `Code_Analysis`:
 
 ```powershell
-# Chạy unittest (130 tests; bỏ qua test_ai_only_pipeline.py kiểu hàm pytest)
+# Chạy unittest (bỏ qua test_config_3_label_pipeline.py kiểu hàm pytest)
 .venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py" -v
 
 # Chạy file test kiểu pytest trong models_ml
-.venv\Scripts\python.exe -m pytest tests/models_ml/test_ai_only_pipeline.py -v
+.venv\Scripts\python.exe -m pytest tests/models_ml/test_config_3_label_pipeline.py -v
 ```

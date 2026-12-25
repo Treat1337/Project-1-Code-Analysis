@@ -145,9 +145,9 @@
       ],
       "rationale": "Distinguishes correct submissions (accepted), logic/output errors (wrong_answer), and execution/complexity failures (runtime_or_tle = RE + TLE). Compile Error is kept in master data for compiler diagnostics; MLE and Presentation Error are excluded to avoid ambiguous merging."
     },
-    "ai_only": {
-      "aliases": ["ai", "ai_only", "ai_only_3class", "non_tool"],
-      "name": "AI-Only Three-Class Defect Classification (WA vs RE vs TLE)",
+    "config_3_label": {
+      "aliases": ["config_3_label", "3_label", "ai_only", "ai", "ai_only_3class", "non_tool"],
+      "name": "Config 3-Label Defect Classification (WA vs RE vs TLE)",
       "classes": ["runtime_error", "time_limit_exceeded", "wrong_answer"],
       "mapping": {
         "Wrong Answer": "wrong_answer",
@@ -177,9 +177,9 @@
       },
       "rationale": "Excludes deterministic/tool-owned verdicts (Accepted, Compile Error) so AI focuses strictly on historical non-AC, non-CE verdicts available in the existing deduplicated 7.42M-row cache (3,083,754 rows across 3,717 problems)."
     },
-    "ai_only_5class": {
-      "aliases": ["ai_5class", "ai_only_5class", "non_tool_5class"],
-      "name": "AI-Only Five-Class Defect Classification (WA vs RE vs TLE vs MLE vs PE)",
+    "config_5_label_non_tool": {
+      "aliases": ["config_5_label_non_tool", "ai_only_5class", "ai_5class", "non_tool_5class"],
+      "name": "Config 5-Label Non-Tool Defect Classification (WA vs RE vs TLE vs MLE vs PE)",
       "classes": [
         "memory_limit_exceeded",
         "presentation_error",

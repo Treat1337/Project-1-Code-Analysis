@@ -50,7 +50,7 @@ testcase_generator/
 |---|---|---|
 | `testcase_generator/main.py` | CLI Entry point | Điều phối toàn bộ pipeline: nạp bài toán -> phân tích đề -> sinh input -> chạy reference trong Docker -> áp dụng quality gate -> lưu file & báo cáo. |
 | `testcase_generator/config.py` | Cấu hình package | Quy định đường dẫn `Dataset/Project_CodeNet`, `Dataset/TestCase`, `RUNNER_IMAGE` (`code-analysis-runner:latest`), giới hạn `MAX_INPUT_BYTES` (16 KB), `TARGET_TESTCASES` (10), `MIN_VERIFIED_TESTCASES` (5). |
-| `ai/ollama_client.py` | Sinh input bằng AI | Giao tiếp Ollama cục bộ (`qwen3.5:4b`) khi bật cờ `--use-ai` để sinh test case thông thường và edge cases. |
+| `ai/ollama_client.py` | Phân tích đặc tả bằng AI | Giao tiếp Ollama cục bộ (`qwen3.5:4b`) khi bật cờ `--use-ai` để trích `constraints` và `edge_cases`, đồng thời phát hiện `insufficient_specification`. Kết quả thực tế được truyền trực tiếp vào `DeterministicTestcaseGenerator.generate(description, ai_analysis=...)` và lưu metadata (`ai_used`, `ai_constraints_count`, `ai_edge_cases_count`) trong `manifest.json`. |
 | `generators/testcase_generator.py` | Sinh input xác định | `DeterministicTestcaseGenerator` tạo testcase cơ bản khi không dùng AI hoặc kết hợp bổ sung. |
 | `execution/reference_runner.py` | Docker Sandbox Runner | Biên dịch và chạy code Accepted tham chiếu trong container `code-analysis-runner:latest` cô lập mạng và giới hạn tài nguyên. |
 | `storage/testcase_writer.py` & `manifest_manager.py` | Lưu trữ kết quả | Chỉ ghi các cặp `.in`/`.out` đã xác minh thành công và cập nhật `manifest.json`. |
@@ -61,7 +61,7 @@ testcase_generator/
 ## 5. Luồng hoạt động (Đầu vào & Đầu ra)
 
 1. **Đầu vào:** Đọc HTML đề bài (`problem_descriptions/pXXXXX.html`), metadata và các submission C++ `Accepted` từ `Dataset/Project_CodeNet/`.
-2. **Phân tích & Sinh input:** Tạo tối đa `TARGET_TESTCASES` (10) input ứng viên (`.in`) bằng `DeterministicTestcaseGenerator` hoặc Owen (`--use-ai`).
+2. **Phân tích & Sinh input:** Tạo tối đa `TARGET_TESTCASES` (10) input ứng viên (`.in`) theo hạn mức `2 normal / 2 boundary / 2 edge / 3 random / 1 stress`. Khi bật `--use-ai`, `constraints` và `edge_cases` từ `analyze_specification()` được truyền trực tiếp vào `DeterministicTestcaseGenerator.generate(..., ai_analysis=...)` (tự fallback an toàn về sinh tất định nếu Ollama lỗi/timeout).
 3. **Xác minh đầu ra:** Biên dịch lời giải chuẩn trong Docker (`reference_runner.py`), chạy từng input (có retry nếu timeout) để thu `stdout` chuẩn (`.out`).
 4. **Quality Gate & Lưu trữ:**
    - Nếu số testcase xác minh đạt `>= MIN_VERIFIED_TESTCASES` (5/10), trạng thái là `COMPLETED` và ghi các file vào `Dataset/TestCase/<problem_id>/`.

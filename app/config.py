@@ -73,8 +73,9 @@ TAXONOMY_VERSION: str = "v1.0.0"
 # ---------------------------------------------------------------------------
 # Server / network
 # ---------------------------------------------------------------------------
-HOST: str = os.getenv("HOST", "0.0.0.0")
+HOST: str = os.getenv("HOST", "127.0.0.1")
 PORT: int = int(os.getenv("PORT", "8000"))
+INTERNAL_API_KEY: str = os.getenv("INTERNAL_API_KEY", "").strip()
 
 # ---------------------------------------------------------------------------
 # Ollama / LLM
@@ -82,6 +83,8 @@ PORT: int = int(os.getenv("PORT", "8000"))
 QWEN_ENABLED: bool = os.getenv("QWEN_ENABLED", "1").strip().lower() not in {"0", "false", "no"}
 QWEN_BASE_URL: str = os.getenv("QWEN_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
 QWEN_MODEL: str = os.getenv("QWEN_MODEL", "qwen3.5:4b")
+QWEN_NUM_PREDICT: int = int(os.getenv("QWEN_NUM_PREDICT", "1024"))
+QWEN_TIMEOUT_SECONDS: int = int(os.getenv("QWEN_TIMEOUT_SECONDS", "75"))
 
 AI_API_KEY: str = os.getenv("AI_API_KEY", "").strip()
 AI_BASE_URL: str = os.getenv("AI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
@@ -92,6 +95,9 @@ AI_MODEL: str = os.getenv("AI_MODEL", "gpt-4o-mini")
 # ---------------------------------------------------------------------------
 APP_ENV: str = os.getenv("APP_ENV", "development").strip().lower()
 RUNNER_IMAGE: str = os.getenv("RUNNER_IMAGE", "code-analysis-runner:latest")
+DOCKER_SECCOMP_PROFILE: Path = Path(
+    os.getenv("DOCKER_SECCOMP_PROFILE", str(PROJECT_ROOT / "runner" / "seccomp_sandbox.json"))
+).resolve()
 ALLOW_LOCAL_EXECUTION_FALLBACK: bool = os.getenv(
     "ALLOW_LOCAL_EXECUTION_FALLBACK",
     "false" if APP_ENV == "production" else "true",

@@ -21,7 +21,9 @@ from pathlib import Path
 from typing import Any
 
 import requests
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
+
+from app.api.security import require_internal_or_loopback
 
 from app.config import (
     ASTNN_MODEL_DIR,
@@ -309,7 +311,7 @@ class OwenAnalysisRequest(ClassifyRequest):
     verdict: str = Field(default="")
 
 
-@router.post("/api/analysis/owen-rag")
+@router.post("/api/analysis/owen-rag", dependencies=[Depends(require_internal_or_loopback)])
 def api_owen_rag_analysis(request: OwenAnalysisRequest) -> dict[str, Any]:
     """
     On-demand AI Analysis endpoint:
@@ -361,7 +363,7 @@ def api_owen_rag_analysis(request: OwenAnalysisRequest) -> dict[str, Any]:
     return report
 
 
-@router.post("/api/models/predict")
+@router.post("/api/models/predict", dependencies=[Depends(require_internal_or_loopback)])
 def predict_models(request: ClassifyRequest) -> dict[str, Any]:
     """Run the requested model-labeling or user-triggered Owen analysis stage."""
     if request.stage == "models":

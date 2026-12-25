@@ -216,7 +216,50 @@ class DeterministicTestcaseGenerator:
             index += 1
         return unique[:10]
 
-    def generate(self, description: dict[str, object]) -> list[dict[str, str]]:
+    def _build_ai_edge_candidates(
+        self,
+        edge_hints: list[str],
+        template: str,
+        token_count: int,
+        minimum: int,
+        maximum: int,
+        finalize_vector,
+    ) -> list[dict[str, str]]:
+        """Convert AI-suggested edge_cases text hints into safe bounded integer candidates."""
+        out: list[dict[str, str]] = []
+        for raw_hint in edge_hints:
+            hint = str(raw_hint or "").strip()
+            if not hint:
+                continue
+            low = hint.lower()
+            nums = [int(v) for v in INTEGER_TOKEN_RE.findall(hint)]
+            clamped = [max(minimum, min(maximum, v)) for v in nums]
+            if len(clamped) == token_count:
+                out.append({"type": "edge", "stdin": _replace_integer_tokens(template, finalize_vector(clamped))})
+                continue
+            if any(k in low for k in ("all zero", "all 0", "zeros", "toàn 0")):
+                if minimum <= 0 <= maximum:
+                    out.append({"type": "edge", "stdin": _replace_integer_tokens(template, finalize_vector([0] * token_count))})
+                    continue
+            if any(k in low for k in ("all max", "maximum", "upper bound", "giá trị lớn nhất")):
+                out.append({"type": "edge", "stdin": _replace_integer_tokens(template, finalize_vector([maximum] * token_count))})
+                continue
+            if any(k in low for k in ("all min", "minimum", "lower bound", "giá trị nhỏ nhất")):
+                out.append({"type": "edge", "stdin": _replace_integer_tokens(template, finalize_vector([minimum] * token_count))})
+                continue
+            if any(k in low for k in ("equal", "duplicate", "same value", "bằng nhau")):
+                val = clamped[0] if clamped else max(minimum, min(maximum, (minimum + maximum) // 2))
+                out.append({"type": "edge", "stdin": _replace_integer_tokens(template, finalize_vector([val] * token_count))})
+                continue
+            if len(clamped) == 1:
+                out.append({"type": "edge", "stdin": _replace_integer_tokens(template, finalize_vector([clamped[0]] * token_count))})
+        return out
+
+    def generate(
+        self,
+        description: dict[str, object],
+        ai_analysis: dict[str, object] | None = None,
+    ) -> list[dict[str, str]]:
         samples = description.get("sample_testcases") or []
         if not isinstance(samples, list) or not samples:
             return []
@@ -228,6 +271,17 @@ class DeterministicTestcaseGenerator:
             return []
 
         constraints = str(description.get("constraints") or "")
+        ai_edge_hints: list[str] = []
+        if isinstance(ai_analysis, dict) and not ai_analysis.get("insufficient_specification"):
+            ai_constraints = ai_analysis.get("constraints")
+            if isinstance(ai_constraints, list):
+                extra = "\n".join(str(c).strip() for c in ai_constraints if str(c).strip())
+                if extra:
+                    constraints = f"{constraints}\n{extra}".strip()
+            raw_edges = ai_analysis.get("edge_cases")
+            if isinstance(raw_edges, list):
+                ai_edge_hints = [str(e).strip() for e in raw_edges if str(e).strip()]
+
         integer_tokens = [int(value) for value in INTEGER_TOKEN_RE.findall(template)]
         has_letters = bool(re.search(r"[A-Za-z]", template))
 
@@ -288,6 +342,10 @@ class DeterministicTestcaseGenerator:
             sorted((_bounded_random(self.rng, minimum, maximum) for _ in range(token_count)), reverse=True)
         )
 
+        ai_edge_candidates = self._build_ai_edge_candidates(
+            ai_edge_hints, template, token_count, minimum, maximum, finalize_vector
+        )
+        candidates.extend(ai_edge_candidates)
         candidates.extend(
             [
                 {

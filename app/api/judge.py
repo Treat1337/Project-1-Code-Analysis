@@ -22,7 +22,9 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
+
+from app.api.security import require_internal_or_loopback
 
 from app.config import ALLOW_LOCAL_EXECUTION_FALLBACK, CODE_NET_METADATA, MAX_OUTPUT_BYTES, TEMP_DIR
 from app.schemas.schemas import AnalyzeRequest, ApiRunRequest, RunRequest
@@ -1081,7 +1083,7 @@ def _execute_batch_local(
     }
 
 
-@router.post("/api/run")
+@router.post("/api/run", dependencies=[Depends(require_internal_or_loopback)])
 def api_run(request: ApiRunRequest) -> dict[str, Any]:
     """
     Execute user code against test cases (single run or run_all/submit mode).
@@ -1216,7 +1218,7 @@ def api_run(request: ApiRunRequest) -> dict[str, Any]:
     )
 
 
-@router.post("/analyze")
+@router.post("/analyze", dependencies=[Depends(require_internal_or_loopback)])
 def analyze(request: AnalyzeRequest) -> dict[str, Any]:
     """Full analysis via Docker sandbox runner + Owen & Label-based RAG pipeline."""
     from app.services.localization import localize_errors
@@ -1254,7 +1256,7 @@ def analyze(request: AnalyzeRequest) -> dict[str, Any]:
     }
 
 
-@router.post("/run")
+@router.post("/run", dependencies=[Depends(require_internal_or_loopback)])
 def run_code(request: RunRequest) -> dict[str, Any]:
     """Run code in Docker sandbox (from app/main.py)."""
     try:
