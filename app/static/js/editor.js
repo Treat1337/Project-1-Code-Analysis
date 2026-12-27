@@ -116,7 +116,10 @@ function updateHighlight() {
   const codeEditor = document.getElementById("codeEditor");
   const codeHighlightContent = document.getElementById("codeHighlightContent");
   if (codeHighlightContent && codeEditor) {
-    codeHighlightContent.innerHTML = highlightCpp(codeEditor.value);
+    const val = codeEditor.value.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    // Append a trailing space when ending with newline so <pre> height matches <textarea>
+    const rendered = highlightCpp(val) + (val.endsWith("\n") ? " " : "");
+    codeHighlightContent.innerHTML = rendered;
   }
 }
 
@@ -162,9 +165,24 @@ function updateActiveLine() {
   }
 }
 
+function syncEditorScroll() {
+  const codeEditor = document.getElementById("codeEditor");
+  const codeHighlight = document.getElementById("codeHighlight");
+  const lineNumbers = document.getElementById("lineNumbers");
+  if (!codeEditor) return;
+  if (codeHighlight) {
+    codeHighlight.scrollTop = codeEditor.scrollTop;
+    codeHighlight.scrollLeft = codeEditor.scrollLeft;
+  }
+  if (lineNumbers) {
+    lineNumbers.scrollTop = codeEditor.scrollTop;
+  }
+}
+
 function updateEditor() {
   updateLineNumbers();
   updateHighlight();
+  syncEditorScroll();
   updateActiveLine();
 }
 
@@ -179,16 +197,23 @@ function initEditorEvents() {
   codeEditor.addEventListener("input", () => {
     if (window.state) window.state.code = codeEditor.value;
     updateEditor();
+    requestAnimationFrame(() => {
+      syncEditorScroll();
+      updateActiveLine();
+    });
+  });
+
+  codeEditor.addEventListener("paste", () => {
+    requestAnimationFrame(() => {
+      if (window.state) window.state.code = codeEditor.value;
+      updateEditor();
+      syncEditorScroll();
+      updateActiveLine();
+    });
   });
 
   codeEditor.addEventListener("scroll", () => {
-    if (codeHighlight) {
-      codeHighlight.scrollTop = codeEditor.scrollTop;
-      codeHighlight.scrollLeft = codeEditor.scrollLeft;
-    }
-    if (lineNumbers) {
-      lineNumbers.scrollTop = codeEditor.scrollTop;
-    }
+    syncEditorScroll();
     updateActiveLine();
   });
 

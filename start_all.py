@@ -375,15 +375,16 @@ def step_1_check_environment(orch: Orchestrator) -> tuple[bool, Optional[str], O
             ok = False
 
     # Verify local ML model presence (non-blocking warning)
-    for label, p in (
-        ("ASTNN", PROJECT_ROOT / "models" / "astnn" / "model.pt"),
-        ("CodeBERT", PROJECT_ROOT / "models" / "codebert" / "model.safetensors"),
-        ("CodeClassifier", PROJECT_ROOT / "models" / "classifier" / "model.joblib"),
+    for label, candidates in (
+        ("ASTNN", (PROJECT_ROOT / "models" / "astnn" / "model.pt",)),
+        ("CodeBERT", (PROJECT_ROOT / "models" / "codebert" / "model_static.pt", PROJECT_ROOT / "models" / "codebert" / "model.safetensors")),
+        ("CodeClassifier", (PROJECT_ROOT / "models" / "classifier" / "model.joblib",)),
     ):
-        if p.is_file():
-            LOG.info("  [OK] Local model %s found.", label)
+        found = next((p for p in candidates if p.is_file()), None)
+        if found is not None:
+            LOG.info("  [OK] Local model %s found (%s).", label, found.name)
         else:
-            LOG.warning("  [WARN] Local model %s missing at %s", label, p)
+            LOG.warning("  [WARN] Local model %s missing at %s", label, candidates[0])
 
     # SQLite DB check
     db_path = BACKEND_DIR / "data" / "code_analysis.db"

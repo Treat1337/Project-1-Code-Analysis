@@ -589,22 +589,33 @@ def run_owen_rag_analysis(
         item.get("evidence_source") == "compiler_diagnostic"
         for item in enriched_labels
     )
+    is_en = (output_language or "").strip().lower() == "en"
     if compiler_confirmed:
-        if (output_language or "").strip().lower() == "en":
+        if is_en:
             overall = "The compiler confirmed an undeclared identifier. See the diagnostic evidence and source line below."
         else:
             overall = "Trình biên dịch xác nhận có định danh chưa được khai báo. Xem bằng chứng chẩn đoán và dòng nguồn bên dưới."
     elif classification_status == "no_error" or (
         len(enriched_labels) == 1 and enriched_labels[0]["label_id"] == "QUALITY_NO_ERROR"
     ):
-        overall = "Chưa phát hiện lỗi rõ ràng trong mã nguồn dựa trên bằng chứng hiện có (dự đoán của Owen, chưa phải ground truth đã xác minh)."
+        if is_en:
+            overall = "No clear error was detected in the source code from the available evidence (Owen prediction, not yet verified ground truth)."
+        else:
+            overall = "Chưa phát hiện lỗi rõ ràng trong mã nguồn dựa trên bằng chứng hiện có (dự đoán của Owen, chưa phải ground truth đã xác minh)."
     elif classification_status == "unknown" or (
         len(enriched_labels) == 1 and enriched_labels[0]["label_id"] == "UNKNOWN_OR_INSUFFICIENT_INFO"
     ):
-        overall = "Chưa đủ bằng chứng để kết luận nguyên nhân lỗi cụ thể. Cần bổ sung ngữ cảnh đề bài hoặc log thực thi."
+        if is_en:
+            overall = "Insufficient evidence to conclude a specific root cause. Please provide more problem context or execution logs."
+        else:
+            overall = "Chưa đủ bằng chứng để kết luận nguyên nhân lỗi cụ thể. Cần bổ sung ngữ cảnh đề bài hoặc log thực thi."
     else:
-        names = ", ".join(f"{x['name_vi']} ({x['label_id']})" for x in enriched_labels)
-        overall = f"Owen phát hiện {len(enriched_labels)} nhóm vấn đề: {names}. (Kết quả phân tích tự động, chưa qua quản trị viên xác minh)."
+        if is_en:
+            names = ", ".join(f"{x.get('name_en') or x['name_vi']} ({x['label_id']})" for x in enriched_labels)
+            overall = f"Owen detected {len(enriched_labels)} issue group(s): {names}. (Automated analysis, not yet verified by an admin)."
+        else:
+            names = ", ".join(f"{x['name_vi']} ({x['label_id']})" for x in enriched_labels)
+            overall = f"Owen phát hiện {len(enriched_labels)} nhóm vấn đề: {names}. (Kết quả phân tích tự động, chưa qua quản trị viên xác minh)."
 
     duration_ms = round((time.monotonic() - started) * 1000)
     logger.info(

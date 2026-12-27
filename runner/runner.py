@@ -193,17 +193,6 @@ def main() -> None:
         rc = res["returncode"]
         out_bytes = res["output_size_bytes"]
 
-        if res["timed_out"]:
-            results.append({
-                "case": index,
-                "status": "TIME_LIMIT_EXCEEDED",
-                "termination_reason": "timeout",
-                "duration_ms": res["duration_ms"],
-                "output_size_bytes": out_bytes,
-            })
-            verdict = "TIME_LIMIT_EXCEEDED"
-            diagnostic = f"Test case {index} exceeded the {case_timeout:g}s time limit"
-            break
         if res["output_exceeded"]:
             results.append({
                 "case": index,
@@ -214,6 +203,17 @@ def main() -> None:
             })
             verdict = "OUTPUT_LIMIT_EXCEEDED"
             diagnostic = f"Test case {index} exceeded the {max_output} byte output limit"
+            break
+        if res["timed_out"]:
+            results.append({
+                "case": index,
+                "status": "TIME_LIMIT_EXCEEDED",
+                "termination_reason": "timeout",
+                "duration_ms": res["duration_ms"],
+                "output_size_bytes": out_bytes,
+            })
+            verdict = "TIME_LIMIT_EXCEEDED"
+            diagnostic = f"Test case {index} exceeded the {case_timeout:g}s time limit"
             break
         if rc:
             lower_err = stderr.lower()

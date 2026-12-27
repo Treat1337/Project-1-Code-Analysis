@@ -116,7 +116,7 @@ int main() {
     // -------------------------------------------------------------------------
     // Problem Loading & Rendering
     // -------------------------------------------------------------------------
-    async function loadProblemList() {
+    async function loadProblemList(attempt = 0) {
       try {
         const res = await fetch(`${API_BASE}/api/problems`);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -133,6 +133,10 @@ int main() {
 
         loadProblem(initialPid);
       } catch (err) {
+        if (attempt < 2) {
+          setTimeout(() => loadProblemList(attempt + 1), 600 * (attempt + 1));
+          return;
+        }
         console.error("Failed to load problem list:", err);
         leftBody.innerHTML = `<div class="result-card error"><strong>${escapeHtml(window.i18n.t("problem.loadError"))}</strong><p>${escapeHtml(err.message)}</p></div>`;
       }
@@ -241,7 +245,8 @@ int main() {
             </div>
           `;
           document.getElementById("btnCopySolution").addEventListener("click", () => {
-            navigator.clipboard.writeText(sol.code || "");
+            const normalizedCode = String(sol.code || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+            navigator.clipboard.writeText(normalizedCode);
             const btn = document.getElementById("btnCopySolution");
             btn.textContent = t("common.copied");
             setTimeout(() => { btn.textContent = `📋 ${t("common.copyCode")}`; }, 2000);
@@ -400,15 +405,22 @@ int main() {
 
       let diffHtml = "";
       if (res.actual_output !== undefined || res.expected_output !== undefined) {
+        const formatOutputPreview = (raw) => {
+          const text = String(raw || "");
+          if (!text) return t("testcase.emptyInput");
+          const MAX_PREVIEW_CHARS = 4000;
+          if (text.length <= MAX_PREVIEW_CHARS) return text;
+          return `${text.slice(0, MAX_PREVIEW_CHARS)}\n... [truncated ${text.length - MAX_PREVIEW_CHARS} chars]`;
+        };
         diffHtml = `
           <div class="output-diff-grid">
             <div>
               <div class="field-label">${escapeHtml(t("result.yourOutput"))}:</div>
-              <div class="output-box">${escapeHtml(res.actual_output || t("testcase.emptyInput"))}</div>
+              <div class="output-box">${escapeHtml(formatOutputPreview(res.actual_output))}</div>
             </div>
             <div>
               <div class="field-label">${escapeHtml(t("result.expected"))}:</div>
-              <div class="output-box">${escapeHtml(res.expected_output || t("testcase.emptyInput"))}</div>
+              <div class="output-box">${escapeHtml(formatOutputPreview(res.expected_output))}</div>
             </div>
           </div>
         `;
@@ -661,6 +673,16 @@ int main() {
       }
 
       saveCurrentCaseInputs();
+      cancelPendingAiRequest();
+      state.aiReport = null;
+      state.aiMode = null;
+      if (typeof aiBadgeContainer !== "undefined" && aiBadgeContainer) {
+        aiBadgeContainer.innerHTML = "";
+      }
+      const aiBodyEl = document.getElementById("aiFeedbackBody");
+      if (aiBodyEl) {
+        aiBodyEl.innerHTML = "";
+      }
       const runBtns = [document.getElementById("btnRun")].filter(Boolean);
       const submitBtns = [document.getElementById("btnSubmit")].filter(Boolean);
       const activeBtns = runAll ? submitBtns : runBtns;
@@ -1471,6 +1493,7 @@ int main() {
         low: "ai.riskLow",
         medium: "ai.riskMedium",
         high: "ai.riskHigh",
+        critical: "ai.riskCritical",
       }[String(level || "").trim().toLowerCase()];
       return key ? window.i18n.t(key) : level;
     }
@@ -1761,7 +1784,10 @@ int main() {
           : report.label_source === ""
             ? t("detail.labelSourceRunner")
             : (report.label_source === "owen" || report.primary_label ? "OWEN" : ""));
-      const primaryLabelHtml = primaryLabel
+      const isAcceptedReport = report.skip_reason === "official_accepted_verdict"
+        || String(state.lastRunResult?.verdict || "").toLowerCase() === "accepted";
+      const showPrimaryLabel = primaryLabel && !(isAcceptedReport && String(primaryLabel).toLowerCase() === "unknown");
+      const primaryLabelHtml = showPrimaryLabel
         ? `<div class="ai-review-meta" style="margin-top:8px;"><strong>${escapeHtml(t("detail.currentLabel"))}:</strong> <span class="status-pill">${escapeHtml(primaryLabelName)}</span>${primaryLabelSource ? ` <span class="ai-review-meta">(${escapeHtml(primaryLabelSource)})</span>` : ""}${report.primary_label_evidence && (!report.current_label || report.current_label === report.primary_label) ? `<div>${escapeHtml(report.primary_label_evidence)}</div>` : ""}</div>`
         : "";
       const groupTags = groups.map((group) => `
@@ -1852,8 +1878,10 @@ int main() {
       ));
       const emptyHtml = labels.length
         ? ""
-        : `<div class="ai-review-empty ${noIssue ? "is-positive" : ""}">${escapeHtml(
-            noIssue ? t("ai.reviewNoIssuesNotice") : t("ai.noLabels")
+        : `<div class="ai-review-empty ${noIssue || isAcceptedReport ? "is-positive" : ""}">${escapeHtml(
+            isAcceptedReport
+              ? t("ai.reviewAcceptedNotice")
+              : (noIssue ? t("ai.reviewNoIssuesNotice") : t("ai.noLabels"))
           )}</div>`;
       const unmatchedHtml = unmatchedAnnotations.length
         ? `<div>${renderErrorAnnotationsHtml(unmatchedAnnotations, false)}</div>`
@@ -1876,9 +1904,11 @@ int main() {
           <section class="ai-review-assessment">
             <div class="ai-review-eyebrow">${escapeHtml(t("ai.reviewOverall"))}</div>
             <div class="ai-review-assessment-text">${formatAiInlineText(
-              report.overall_assessment_key
-                ? t(report.overall_assessment_key)
-                : report.overall_assessment || t("ai.reviewNoIssuesNotice")
+              isAcceptedReport
+                ? t("ai.reviewAcceptedNotice")
+                : (report.overall_assessment_key
+                    ? t(report.overall_assessment_key)
+                    : report.overall_assessment || t("ai.reviewNoIssuesNotice"))
             )}</div>
             ${primaryLabelHtml}
             ${report.rag_warning ? `<div class="ai-review-meta" style="margin-top:6px; color:var(--yellow, #d29922);">${escapeHtml(report.rag_warning)}</div>` : ""}
@@ -2168,7 +2198,7 @@ int main() {
           comp.termination_reason ? `<strong>Reason:</strong> <code>${escapeHtml(comp.termination_reason)}</code>` : "",
         ].filter(Boolean).join(" | ");
         document.getElementById("detailCompilerBox").innerHTML = `
-          <div><strong>Execution Verdict:</strong> <code>${escapeHtml(execVerdict)}</code> · <strong>Nguồn verdict:</strong> <span>${escapeHtml(verdictSourceDisplay)}</span> | ${escapeHtml(t("detail.compileStatus"))} <strong>${escapeHtml(localizedStatus(comp.status || sub.compile_status || "—"))}</strong></div>
+          <div><strong>Execution Verdict:</strong> <code>${escapeHtml(execVerdict)}</code> · <strong>${escapeHtml(t("detail.verdictSource"))}</strong> <span>${escapeHtml(verdictSourceDisplay)}</span> | ${escapeHtml(t("detail.compileStatus"))} <strong>${escapeHtml(localizedStatus(comp.status || sub.compile_status || "—"))}</strong></div>
           <div style="margin-top:4px; font-size:12px; color:var(--text-secondary);">${metricsParts}</div>
           ${consensusBox}
           ${currentLabelInfo}
@@ -2355,6 +2385,25 @@ int main() {
           showAlert(alertEl, "error", window.i18n.translateBackendError(data.error, res.status));
           return;
         }
+        showAlert(alertEl, "success", t("auth.registerSuccess"));
+        try {
+          const loginRes = await fetch(`${AUTH_API_BASE}/api/auth/login`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            credentials: "include",
+            body: JSON.stringify({ username, password }),
+          });
+          const loginData = await loginRes.json().catch(() => ({}));
+          if (loginRes.ok && loginData.user) {
+            state.user = loginData.user;
+            state.csrfToken = loginData.csrf_token || getCookie("ca_csrf");
+            await loadProblemStatuses();
+            renderAuthToolbar();
+            renderDrawerList(drawerSearch?.value || "");
+            closeAuthModal();
+            return;
+          }
+        } catch (_) {}
         switchAuthTab("login");
         document.getElementById("loginIdentifier").value = username;
         showAlert(alertEl, "success", t("auth.registerSuccess"));

@@ -55,7 +55,7 @@
       display: flex;
       align-items: center;
       padding: 0 12px;
-      gap: 10px;
+      gap: 8px;
       z-index: 10;
     }
     .topbar-brand {
@@ -65,6 +65,8 @@
       align-items: center;
       gap: 6px;
       color: #ffa116;
+      white-space: nowrap;
+      flex-shrink: 0;
     }
     .btn {
       display: inline-flex;
@@ -80,6 +82,8 @@
       background: transparent;
       color: var(--text-muted);
       transition: all 0.15s ease;
+      white-space: nowrap;
+      flex-shrink: 0;
     }
     .btn:hover {
       background: #2a2a2a;
@@ -116,8 +120,19 @@
       font-size: 14px;
       white-space: nowrap;
       overflow: hidden;
+      min-width: 0;
+      max-width: 520px;
+      flex: 0 1 520px;
+    }
+    #topProblemTitle {
+      overflow: hidden;
       text-overflow: ellipsis;
-      max-width: 400px;
+      white-space: nowrap;
+      min-width: 0;
+    }
+    #topProblemLimits {
+      flex-shrink: 0;
+      white-space: nowrap;
     }
     .prob-id-badge {
       padding: 2px 7px;
@@ -708,6 +723,9 @@
       gap: 10px;
       margin-top: 10px;
     }
+    .output-diff-grid > div {
+      min-width: 0;
+    }
     .output-box {
       background: #141414;
       border: 1px solid #333;
@@ -716,8 +734,11 @@
       font-family: Consolas, monospace;
       font-size: 12px;
       white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      word-break: break-word;
       max-height: 150px;
       overflow-y: auto;
+      overflow-x: auto;
       color: #e6edf3;
     }
     .stderr-box {

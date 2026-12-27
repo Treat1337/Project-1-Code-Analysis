@@ -358,18 +358,21 @@ func (s *CodeService) Submit(ctx context.Context, userID int64, input CodeSubmit
 			analysis.ModelLabelReason = "code accepted; no error diagnostic label assigned"
 			historyEvidence = "All test cases passed"
 		case "MEMORY_LIMIT_EXCEEDED":
+			currentLabel = "memory_limit_exceeded"
 			finalLabel = "MEMORY_LIMIT_EXCEEDED"
 			finalLabelSource = "COMPILER/JUDGE"
 			analysis.ModelLabelStatus = "skipped_memory_limit_exceeded"
 			analysis.ModelLabelReason = "memory limit exceeded determined by memory monitor"
 			historyEvidence = "Process exceeded configured memory limit"
 		case "PRESENTATION_ERROR":
+			currentLabel = "presentation_error"
 			finalLabel = "PRESENTATION_ERROR"
 			finalLabelSource = "COMPILER/JUDGE"
 			analysis.ModelLabelStatus = "skipped_presentation_error"
 			analysis.ModelLabelReason = "presentation error determined by output checker"
 			historyEvidence = "Content matched but formatting differed"
 		case "OUTPUT_LIMIT_EXCEEDED":
+			currentLabel = "output_limit_exceeded"
 			finalLabel = "OUTPUT_LIMIT_EXCEEDED"
 			finalLabelSource = "COMPILER/JUDGE"
 			analysis.ModelLabelStatus = "skipped_output_limit_exceeded"
@@ -795,9 +798,17 @@ func (s *CodeService) AnalyzeSubmission(ctx context.Context, submissionID, userI
 
 	officialCanonical := normalizePrimaryLabel(execVerdict)
 	disagreement := owenLabel != "" && officialCanonical != "" && owenLabel != officialCanonical
+	effectiveCanonicalLabel := owenLabel
 	if disagreement {
 		result.OwenRAG["diagnostic_disagreement"] = true
 		result.OwenRAG["official_execution_verdict"] = execVerdict
+		// Preserve the authoritative execution verdict for current_label/statistics
+		// rather than letting Owen overwrite e.g. TLE with WA.
+		effectiveCanonicalLabel = ""
+		fallbackLabel = officialCanonical
+		if fallbackSource == "" {
+			fallbackSource = "judge"
+		}
 		log.Printf(
 			"event=owen_judge_disagreement request_id=%s submission_id=%d official_verdict=%q owen_prediction=%q action=preserve_official_verdict",
 			requestID, sub.ID, execVerdict, owenLabel,
@@ -819,7 +830,7 @@ func (s *CodeService) AnalyzeSubmission(ctx context.Context, submissionID, userI
 		AnalysisStatus:     owenAnalysisStatus,
 		ModelName:          modelName,
 		PipelineVersion:    pipelineVersion,
-		CanonicalLabel:     owenLabel,
+		CanonicalLabel:     effectiveCanonicalLabel,
 		DiagnosticLabel:    owenDiagnostic,
 		OwenPrediction:     normalizedOwen,
 		OwenAnalysisStatus: owenSemanticStatus,

@@ -745,20 +745,22 @@ def check_ai_models(ctx: InstallerContext, ollama_bin: Optional[str], ollama_run
 
     # 1. Local ML Models (ASTNN, CodeBERT, CodeClassifier) — NOT Ollama models
     local_checks = [
-        ("ASTNN", MODELS_DIR / "astnn" / "model.pt", MODELS_DIR / "astnn" / "model.json"),
-        ("CodeBERT", MODELS_DIR / "codebert" / "model.safetensors", MODELS_DIR / "codebert" / "config.json"),
-        ("CodeClassifier", MODELS_DIR / "classifier" / "model.joblib", None),
+        ("ASTNN", (MODELS_DIR / "astnn" / "model.pt",), MODELS_DIR / "astnn" / "model.json"),
+        ("CodeBERT", (MODELS_DIR / "codebert" / "model_static.pt", MODELS_DIR / "codebert" / "model.safetensors"), MODELS_DIR / "codebert" / "config.json"),
+        ("CodeClassifier", (MODELS_DIR / "classifier" / "model.joblib",), None),
     ]
     missing_local: list[str] = []
     present_local: list[str] = []
-    for name, primary, secondary in local_checks:
-        ok = primary.is_file() and (secondary is None or secondary.is_file())
-        if ok:
-            size_mb = primary.stat().st_size / (1024 * 1024)
-            print(f"  [OK] Local ML — {name}: {primary.relative_to(PROJECT_ROOT)} ({size_mb:.1f} MB)")
+    for name, primary_candidates, secondary in local_checks:
+        found_primary = next((p for p in primary_candidates if p.is_file()), None)
+        ok = found_primary is not None and (secondary is None or secondary.is_file())
+        if ok and found_primary is not None:
+            size_mb = found_primary.stat().st_size / (1024 * 1024)
+            print(f"  [OK] Local ML — {name}: {found_primary.relative_to(PROJECT_ROOT)} ({size_mb:.1f} MB)")
             present_local.append(name)
         else:
-            print(f"  [MISSING] Local ML — {name}: thiếu file checkpoint tại {primary.relative_to(PROJECT_ROOT)}")
+            expected_path = primary_candidates[0].relative_to(PROJECT_ROOT)
+            print(f"  [MISSING] Local ML — {name}: thiếu file checkpoint tại {expected_path}")
             missing_local.append(name)
 
     # 2. Ollama Model configured in project (.env / app/config.py)
@@ -796,12 +798,18 @@ def check_ai_models(ctx: InstallerContext, ollama_bin: Optional[str], ollama_run
                 ollama_model_status = f"Thiếu: {target_model}"
 
     note = f"Local: {', '.join(present_local) or 'không có'} | Ollama: {ollama_model_status}"
-    if missing_local or ollama_model_status.startswith(("Thiếu", "Tải lỗi")):
+    ollama_missing = ollama_model_status.startswith(("Thiếu", "Tải lỗi"))
+    if missing_local or ollama_missing:
+        remedies: list[str] = []
+        if ollama_missing:
+            remedies.append(f"Chạy 'ollama pull {target_model}' để tải model Ollama.")
+        if missing_local:
+            remedies.append(f"Kiểm tra thư mục models/ cho các checkpoint còn thiếu: {', '.join(missing_local)}.")
         ctx.record(
             "AI Models",
             "Thiếu",
             note=note,
-            remedy=f"Chạy 'ollama pull {target_model}' nếu thiếu model Ollama; kiểm tra thư mục models/ nếu thiếu checkpoint local.",
+            remedy=" ".join(remedies),
         )
     else:
         ctx.record("AI Models", "Thành công", note=note)
